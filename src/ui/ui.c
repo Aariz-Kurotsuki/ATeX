@@ -32,6 +32,7 @@
 #include "ops/archive.h"
 #include "ops/ops.h"
 #include "status/status.h"
+#include "ui/chooser.h"
 #include "ui/fileview.h"
 #include "watch/watch.h"
 
@@ -3202,21 +3203,9 @@ static void ui_ctx_extract_choose(GtkMenuItem *item, gpointer data) {
     (void)item;
     AtxUi *ui = data;
     if (!ui->ctx_target) return;
-    GtkWidget *d = gtk_file_chooser_dialog_new(
-        "Extract to Folder", GTK_WINDOW(ui->window),
-        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Cancel", GTK_RESPONSE_CANCEL,
-        "_Select", GTK_RESPONSE_ACCEPT, NULL);
-    ui_tag_dialog(d);
-    if (ui->nav.current)
-        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(d),
-                                            ui->nav.current);
-    char *dest = NULL;
-    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
-        gchar *sel = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
-        if (sel) dest = g_strdup(sel);
-        g_free(sel);
-    }
-    gtk_widget_destroy(d);
+    char *dest = atx_chooser_run(GTK_WINDOW(ui->window), &ui->dirs, &ui->cfg,
+                                 "Extract to Folder", ui->nav.current,
+                                 ATX_CHOOSER_FOLDER, "_Select");
     if (dest) ui_extract_do(ui, ui->ctx_target, dest);
     g_free(dest);
 }
@@ -6043,6 +6032,10 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-dialog button { background-image: none; background-color: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; text-shadow: none; }\n"
         ".atex-dialog button:hover { background-color: @atex_hover_color; }\n"
         ".atex-dialog button:checked { background-color: alpha(@atex_accent_color, 0.35); }\n"
+        ".atex-chooser paned > separator { background-color: alpha(@atex_border_color, 0.55); min-width: 1px; }\n"
+        ".atex-chooser-bar { padding: 8px 8px 6px 8px; background-color: @atex_header_color; border-bottom: 1px solid alpha(@atex_border_color, 0.45); }\n"
+        ".atex-chooser-footer { padding: 6px 12px; background-color: @atex_surface_color; border-top: 1px solid alpha(@atex_border_color, 0.45); }\n"
+        ".atex-chooser-footer label { color: @atex_text_dim_color; }\n"
         ".atex-dialog colorbutton button { padding: 2px; }\n"
         "menu, .menu, .context-menu { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; padding: 5px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
         "menu menuitem { background-color: transparent; background-image: none; color: @atex_text_color; padding: 6px 12px; margin: 1px 0; border-radius: 5px; box-shadow: none; text-shadow: none; }\n"

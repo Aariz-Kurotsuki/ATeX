@@ -75,7 +75,9 @@ window for that directory through pkexec with explicit argument vectors. New
 file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
 and Properties shows name, location, file type, human-readable size with
 exact bytes, size on disk, modified time, permissions and full path (plus the
-item count for folders). Extraction runs in process on zlib with validated entry paths
+item count for folders). "Extract to…" opens ATEX's own file/folder chooser
+(quick-access places sidebar, editable path bar, async-scanned file list with
+the same columns and icons, and Cancel/Select actions). Extraction runs in process on zlib with validated entry paths
 (no absolute paths, `..`, or symlink escapes), replaces files only after an
 overwrite confirmation, and rejects unsupported or malformed archives with a
 clear error. Details and List share Explorer-style columns (Name, Date
