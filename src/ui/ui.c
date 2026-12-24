@@ -34,6 +34,7 @@
 #include "query/query.h"
 #include "status/status.h"
 #include "ui/chooser.h"
+#include "ui/debug.h"
 #include "ui/portal.h"
 #include "ui/fileview.h"
 #include "ui/terminal.h"
@@ -314,6 +315,7 @@ static void ui_terminal_exited(AtxTerminal *term, int status, gpointer data) {
     (void)term;
     AtxUi *ui = data;
     if (!ui || ui->destroying) return;
+    atx_ui_debug("terminal: shell exited raw_status=%d", status);
     char msg[96];
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
@@ -334,6 +336,7 @@ static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
     if (!ui || !ui->term_revealer) return;
     if (visible) {
         if (!atx_terminal_available()) {
+            atx_ui_debug("terminal: unavailable (built without libvterm)");
             ui->cfg.terminal = false;
             ui_terminal_sync_controls(ui);
             ui_set_status(ui, NULL,
@@ -346,8 +349,11 @@ static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
                                   : (ui->nav.current && ui->nav.current[0]
                                          ? ui->nav.current
                                          : ui->dirs.home);
+            atx_ui_debug("terminal: spawning shell in %s",
+                         dir ? dir : "(null)");
             ui->terminal = atx_terminal_new(&ui->cfg, dir);
             if (!ui->terminal) {
+                atx_ui_debug("terminal: spawn failed");
                 ui->cfg.terminal = false;
                 ui_terminal_sync_controls(ui);
                 ui_set_status(ui, NULL, "Could not start terminal");
@@ -380,6 +386,7 @@ static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
                    (ui->term_revealer &&
                     gtk_revealer_get_reveal_child(
                         GTK_REVEALER(ui->term_revealer)));
+        if (was) atx_ui_debug("terminal: hiding panel");
         ui_terminal_destroy(ui);
         ui->cfg.terminal = false;
         ui_terminal_sync_controls(ui);
@@ -412,6 +419,8 @@ static void ui_terminal_restart_clicked(GtkButton *btn, gpointer data) {
     (void)btn;
     AtxUi *ui = data;
     if (!ui || !ui->terminal) return;
+    atx_ui_debug("terminal: restarting shell in %s",
+                 ui->nav.current ? ui->nav.current : "(null)");
     atx_terminal_restart(ui->terminal, ui->nav.current);
     ui_terminal_update_path(ui);
     atx_terminal_focus(ui->terminal);
@@ -638,6 +647,8 @@ static void ui_watch_start(AtxUi *ui) {
     ui_watch_stop(ui);
     ui->watch_manual = false;
     if (!ui->cfg.watch || !ui->nav.current) {
+        atx_ui_debug("watch: disabled for %s",
+                     ui->nav.current ? ui->nav.current : "(none)");
         ui->watch_manual = true;
         return;
     }
@@ -646,12 +657,16 @@ static void ui_watch_start(AtxUi *ui) {
     AtxError err;
     atx_error_clear(&err);
     if (atx_watch_open(&ui->watch, ui->nav.current, &o, &err) != 0) {
+        atx_ui_debug("watch: open failed for %s: %s", ui->nav.current,
+                     err.message[0] ? err.message : "error");
         ui->watch_manual = true;
         ui_set_status(ui, NULL, "Watch unavailable — use Refresh");
         return;
     }
     if (!atx_watch_is_available(&ui->watch)) {
         char *reason = g_strdup(atx_watch_fallback_reason(&ui->watch));
+        atx_ui_debug("watch: fallback for %s: %s", ui->nav.current,
+                     reason && reason[0] ? reason : "unavailable");
         atx_watch_close(&ui->watch);
         ui->watch_manual = true;
         char msg[256];
@@ -661,6 +676,7 @@ static void ui_watch_start(AtxUi *ui) {
         ui_set_status(ui, NULL, msg);
         return;
     }
+    atx_ui_debug("watch: inotify active for %s", ui->nav.current);
     ui->watch_open = true;
     int fd = atx_watch_fd(&ui->watch);
     if (fd >= 0) {
@@ -866,12 +882,14 @@ typedef struct {
     bool has_snapshot;
     AtxError err;
     bool ok;
+    gint64 started_us;
 } UiScanResult;
 
 typedef struct {
     guint gen;
     char *path;
     AtxListOptions opts;
+    gint64 started_us;
 } UiScanJob;
 
 typedef struct {
@@ -951,6 +969,7 @@ static void ui_scan_thread(GTask *task, gpointer source, gpointer data,
     UiScanResult *r = g_new0(UiScanResult, 1);
     r->gen = job->gen;
     r->path = g_strdup(job->path);
+    r->started_us = job->started_us;
     atx_error_clear(&r->err);
     if (atx_dir_scan(job->path, &job->opts, &r->listing, &r->err) == 0) {
         r->ok = true;
@@ -1004,6 +1023,7 @@ typedef struct {
     char *root;
     char *pattern;
     bool hidden;
+    gint64 started_us;
 } UiSearchJob;
 
 typedef struct {
@@ -1014,6 +1034,7 @@ typedef struct {
     bool canceled;
     bool ok;
     AtxError err;
+    gint64 started_us;
 } UiSearchResult;
 
 static void ui_search_job_free(gpointer ptr) {
@@ -1057,6 +1078,7 @@ static void ui_search_thread(GTask *task, gpointer source, gpointer data,
     r->gen = job->gen;
     r->listing.path = g_strdup(job->root);
     r->listing.complete = true;
+    r->started_us = job->started_us;
     atx_error_clear(&r->err);
 
     AtxSearchOptions opts;
@@ -1160,11 +1182,21 @@ static void ui_search_done(GObject *source, GAsyncResult *res, gpointer data) {
     g_clear_object(&ui->search_cancel);
     ui->search_busy = false;
     ui_spinner_set(ui, false);
+    double search_ms = r->started_us
+                           ? (double)(g_get_monotonic_time() -
+                                      r->started_us) /
+                                 1000.0
+                           : 0.0;
     if (r->canceled) {
+        atx_ui_debug("search canceled: \"%s\" (%.1f ms)",
+                     ui->search_query ? ui->search_query : "", search_ms);
         ui_search_result_free(r);
         return;
     }
     if (!r->ok || !r->listing.path) {
+        atx_ui_debug("search failed: \"%s\": %s (%.1f ms)",
+                     ui->search_query ? ui->search_query : "",
+                     r->err.message[0] ? r->err.message : "error", search_ms);
         char msg[640];
         snprintf(msg, sizeof msg, "%s",
                  r->err.message[0] ? r->err.message : "Search failed");
@@ -1179,6 +1211,13 @@ static void ui_search_done(GObject *source, GAsyncResult *res, gpointer data) {
         ui_reload(ui);
         return;
     }
+    atx_ui_debug("search done: \"%s\" root=%s matches=%zu source=%s%s "
+                 "(%.1f ms)",
+                 ui->search_query ? ui->search_query : "",
+                 ui->search_root ? ui->search_root : "(null)",
+                 r->listing.count,
+                 r->source == ATX_SEARCH_SOURCE_ATFIND ? "atfind" : "scan",
+                 r->truncated ? " truncated" : "", search_ms);
     ui->search_source = r->source;
     ui->search_truncated = r->truncated;
     ui->search_count = r->listing.count;
@@ -1231,6 +1270,8 @@ static void ui_search_start(AtxUi *ui) {
     g_clear_pointer(&ui->search_root, g_free);
     ui->search_query = g_strdup(query);
     ui->search_root = g_strdup(ui->nav.current);
+    atx_ui_debug("search start: \"%s\" root=%s hidden=%d", query,
+                 ui->search_root, ui->cfg.show_hidden ? 1 : 0);
     ui->search_active = true;
     ui->search_busy = true;
     ui->search_truncated = false;
@@ -1252,6 +1293,7 @@ static void ui_search_start(AtxUi *ui) {
     job->root = g_strdup(ui->search_root);
     job->pattern = g_strdup(ui->search_query);
     job->hidden = ui->cfg.show_hidden;
+    job->started_us = g_get_monotonic_time();
     GTask *task = g_task_new(NULL, ui->search_cancel, ui_search_done, ui);
     g_task_set_task_data(task, job, ui_search_job_free);
     g_task_run_in_thread(task, ui_search_thread);
@@ -1282,8 +1324,15 @@ static void ui_scan_done(GObject *source, GAsyncResult *res, gpointer data) {
     }
     ui->scan_busy = false;
     ui_spinner_set(ui, false);
+    double scan_ms = r->started_us
+                         ? (double)(g_get_monotonic_time() - r->started_us) /
+                               1000.0
+                         : 0.0;
     if (!r->ok) {
         AtxError err = r->err;
+        atx_ui_debug("scan failed: %s: %s (%.1f ms)",
+                     r->path ? r->path : "(null)",
+                     err.message[0] ? err.message : "error", scan_ms);
         atx_file_view_set_loading(ATX_FILE_VIEW(ui->view), false);
         if (!atx_file_view_get_listing(ATX_FILE_VIEW(ui->view))) {
             atx_file_view_set_empty_message(
@@ -1298,6 +1347,8 @@ static void ui_scan_done(GObject *source, GAsyncResult *res, gpointer data) {
         ui_scan_result_free(r);
         return;
     }
+    atx_ui_debug("scan done: %s items=%zu (%.1f ms)",
+                 r->path ? r->path : "(null)", r->listing.count, scan_ms);
     ui_install_listing(ui, &r->listing);
     if (r->has_snapshot) {
         UiStatJob *sjob = g_new0(UiStatJob, 1);
@@ -1337,9 +1388,11 @@ static void ui_scan_start(AtxUi *ui, bool clear_view) {
     }
     ui->scan_busy = true;
     ui_spinner_set(ui, true);
+    atx_ui_debug("scan start: %s (gen=%u)", ui->nav.current, gen);
     UiScanJob *job = g_new0(UiScanJob, 1);
     job->gen = gen;
     job->path = g_strdup(ui->nav.current);
+    job->started_us = g_get_monotonic_time();
     atx_list_options_init(&job->opts);
     job->opts.show_hidden = ui->cfg.show_hidden;
     job->opts.sort_key = ui->cfg.sort_key;
@@ -1352,6 +1405,7 @@ static void ui_scan_start(AtxUi *ui, bool clear_view) {
 
 static void ui_reload(AtxUi *ui) {
     if (!ui || !ui->nav.current) return;
+    atx_ui_debug("reload: %s", ui->nav.current);
     ui_scan_start(ui, false);
 }
 
@@ -1389,6 +1443,8 @@ static void ui_navigate_at_home(AtxUi *ui, const char *input,
     atx_error_clear(&err);
     char *abs = ui_resolve_input(ui, input, &err);
     if (!abs) {
+        atx_ui_debug("navigate: invalid path input=%s: %s", input,
+                     err.message[0] ? err.message : "error");
         ui_show_error(ui, &err);
         return;
     }
@@ -1410,6 +1466,7 @@ static void ui_navigate_at_home(AtxUi *ui, const char *input,
         free(abs);
         return;
     }
+    atx_ui_debug("navigate: %s", ui->nav.current ? ui->nav.current : abs);
     free(abs);
     ui->home_full = full_home;
     ui_loc_popover_hide(ui);
@@ -3022,11 +3079,28 @@ static void ui_paste_preflight_thread(GTask *task, gpointer source,
     req.follow_symlinks = job->follow;
     req.conflict = ATX_CONFLICT_FAIL;
     r->ok = atx_op_preflight(&req, &r->pf, &r->err) == 0;
+    if (r->ok)
+        atx_ui_debug("preflight: %s %zu item%s -> %s conflicts=%llu "
+                     "files=%llu dirs=%llu need=%llu free_known=%d "
+                     "enough_space=%d",
+                     r->cut ? "move" : "copy", r->nsrcs,
+                     r->nsrcs == 1 ? "" : "s", r->dst ? r->dst : "(null)",
+                     (unsigned long long)r->pf.conflicts,
+                     (unsigned long long)r->pf.files,
+                     (unsigned long long)r->pf.dirs,
+                     (unsigned long long)r->pf.needed_bytes,
+                     r->pf.free_known ? 1 : 0, r->pf.enough_space ? 1 : 0);
+    else
+        atx_ui_debug("preflight failed: %s",
+                     r->err.message[0] ? r->err.message : "error");
     g_task_return_pointer(task, r, ui_paste_check_free);
 }
 
 static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
                              bool cut, AtxConflictPolicy policy) {
+    atx_ui_debug("paste execute: %s %zu item%s -> %s policy=%d",
+                 cut ? "move" : "copy", internal_n, internal_n == 1 ? "" : "s",
+                 ui->nav.current ? ui->nav.current : "(null)", (int)policy);
     char first_err[512] = "";
     int failures = 0;
     bool any_ok = false;
@@ -3076,6 +3150,7 @@ static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
     }
     if (any_ok && cut) ui_clear_clipboard(ui);
     g_strfreev(internal);
+    atx_ui_debug("paste finished: failures=%d", failures);
     ui_reload(ui);
     if (failures > 0) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
 }
@@ -3106,12 +3181,14 @@ static void ui_paste_preflight_done(GObject *source, GAsyncResult *res,
     if (r->pf.conflicts > 0) {
         int choice = ui_choose_conflict(ui, r->cut, &r->pf, r->nsrcs, r->dst);
         if (choice < 0) {
+            atx_ui_debug("paste: canceled at conflict dialog");
             ui_paste_check_free(r);
             return;
         }
         policy = (AtxConflictPolicy)choice;
         if (r->cut && policy == ATX_CONFLICT_MERGE)
             policy = ATX_CONFLICT_KEEP_BOTH;
+        atx_ui_debug("paste: conflict policy=%d", (int)policy);
     }
     char **srcs = r->srcs;
     r->srcs = NULL;
@@ -6825,6 +6902,12 @@ static void ui_apply_sidebar_width(AtxUi *ui) {
 
 static void ui_apply_appearance(AtxUi *ui) {
     if (!ui) return;
+    atx_ui_debug("appearance: theme=%s density=%d sidebar=%d transparency=%d "
+                 "blur=%d composited=%d terminal=%d",
+                 ui->cfg.theme[0] ? ui->cfg.theme : "system", (int)ui->cfg.density,
+                 ui->cfg.sidebar_width, ui->cfg.header_transparency,
+                 ui->cfg.header_blur ? 1 : 0, ui_is_composited(ui) ? 1 : 0,
+                 ui->cfg.terminal ? 1 : 0);
     ui_reload_css(ui);
     ui_update_blur_region(ui);
     if (ui->view) {
@@ -7370,6 +7453,7 @@ static void ui_runtime_stop(AtxUi *ui) {
 static gboolean ui_on_window_destroy(GtkWidget *widget, gpointer data) {
     (void)widget;
     AtxUi *ui = data;
+    atx_ui_debug("window destroyed");
     ui_runtime_stop(ui);
     gtk_main_quit();
     return FALSE;
@@ -7400,23 +7484,44 @@ static void ui_cleanup(AtxUi *ui) {
 }
 
 int atx_ui_run(int argc, char **argv, const char *start_path) {
+    atx_ui_debug("gtk_init argc=%d", argc);
     gtk_init(&argc, &argv);
     gtk_window_set_default_icon_name("atex");
     AtxUi *ui = g_new0(AtxUi, 1);
     AtxError err;
     atx_error_clear(&err);
     if (atx_dirs_init(&ui->dirs, &err) != 0) {
+        atx_ui_debug("dirs init failed: %s",
+                     err.message[0] ? err.message : "error");
         ui_show_message(NULL, GTK_MESSAGE_ERROR, "ATEX",
                         err.message[0] ? err.message : "Cannot resolve home directory");
         g_free(ui);
         return 1;
     }
+    atx_ui_debug("dirs: home=%s config=%s data=%s cache=%s",
+                 ui->dirs.home ? ui->dirs.home : "(null)",
+                 ui->dirs.config_home ? ui->dirs.config_home : "(null)",
+                 ui->dirs.data_home ? ui->dirs.data_home : "(null)",
+                 ui->dirs.cache_home ? ui->dirs.cache_home : "(null)");
     atx_error_clear(&err);
     if (atx_config_load(&ui->cfg, &ui->dirs, &err) != 0) {
+        atx_ui_debug("config load failed (%s); using defaults",
+                     err.message[0] ? err.message : "missing");
         atx_config_init(&ui->cfg);
         atx_error_clear(&err);
+    } else {
+        atx_ui_debug("config loaded: theme=%s view=%d density=%d "
+                     "sidebar=%d icon=%d hidden=%d watch=%d terminal=%d",
+                     ui->cfg.theme[0] ? ui->cfg.theme : "system",
+                     (int)ui->cfg.view, (int)ui->cfg.density,
+                     ui->cfg.sidebar_width, ui->cfg.icon_size,
+                     ui->cfg.show_hidden ? 1 : 0, ui->cfg.watch ? 1 : 0,
+                     ui->cfg.terminal ? 1 : 0);
     }
-    atx_portal_attach(&ui->dirs, &ui->cfg);
+    if (atx_portal_attach(&ui->dirs, &ui->cfg) == 0)
+        atx_ui_debug("portal: attached");
+    else
+        atx_ui_debug("portal: not available");
     atx_desc_init(&ui->desc);
     if (atx_desc_load(&ui->desc, &ui->dirs, &err) != 0) {
         atx_desc_free(&ui->desc);
@@ -7454,6 +7559,7 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
         memset(&ui->places, 0, sizeof ui->places);
         atx_error_clear(&err);
     }
+    atx_ui_debug("building window");
     ui_build_window(ui);
 
     char *initial = NULL;
@@ -7486,12 +7592,15 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
         if (atx_terminal_available())
             ui_terminal_set_visible(ui, true, ui->nav.current, false);
         else {
+            atx_ui_debug("terminal: config enabled but libvterm unavailable");
             ui->cfg.terminal = false;
             ui_terminal_sync_controls(ui);
         }
     }
+    atx_ui_debug("entering main loop");
     gtk_widget_grab_focus(ui->view);
     gtk_main();
+    atx_ui_debug("main loop exited");
     atx_portal_detach();
     /* Cleanup after main loop exits; window already destroyed. */
     ui_cleanup(ui);

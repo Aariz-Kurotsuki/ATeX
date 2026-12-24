@@ -39,8 +39,13 @@ libraries; zlib is used for in-process archive extraction.
 
 ```sh
 ./atex-ui [PATH]
-./atex-ui --portal    # serve the XDG portal file chooser backend
+./atex-ui --debug [PATH]  # log startup, navigation and runtime events to stderr
+./atex-ui --portal        # serve the XDG portal file chooser backend
 ```
+
+`--debug` is meant for launching `atex-ui` from a terminal; diagnostics are
+written to stderr with elapsed timestamps and nothing is logged when the flag
+is absent.
 
 The UI is a File Explorer-style shell backed only by the headless core:
 custom virtualised Cairo file view (Details, List, Grid) under a tab bar

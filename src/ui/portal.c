@@ -8,6 +8,7 @@
 
 #include "core/error.h"
 #include "ui/chooser.h"
+#include "ui/debug.h"
 #include "ui/ui.h"
 
 #define ATX_PORTAL_NAME "org.freedesktop.impl.portal.desktop.atex"
@@ -73,7 +74,10 @@ static void on_request_method(GDBusConnection *connection,
     (void)interface_name;
     (void)parameters;
     (void)user_data;
-    if (strcmp(method_name, "Close") == 0) atx_chooser_cancel_active();
+    if (strcmp(method_name, "Close") == 0) {
+        atx_ui_debug("portal: Request.Close");
+        atx_chooser_cancel_active();
+    }
     g_dbus_method_invocation_return_value(invocation, NULL);
 }
 
@@ -134,9 +138,6 @@ static void handle_file_method(Portal *p, GVariant *parameters,
     GVariant *opts = NULL;
     g_variant_get(parameters, "(&o&s&s&s@a{sv})", &handle, &app_id,
                   &parent_window, &title, &opts);
-    (void)app_id;
-    (void)parent_window;
-
     const gchar *accept_label = NULL;
     const gchar *current_name = NULL;
     gboolean multiple = FALSE;
@@ -148,8 +149,15 @@ static void handle_file_method(Portal *p, GVariant *parameters,
         g_variant_lookup(opts, "directory", "b", &directory);
     }
     char *folder = option_current_folder(opts);
+    atx_ui_debug("portal: %s app_id=%s parent=%s title=%s dir=%d multi=%d "
+                 "initial=%s",
+                 save ? "SaveFile" : "OpenFile", app_id ? app_id : "",
+                 parent_window ? parent_window : "", title ? title : "",
+                 directory ? 1 : 0, multiple ? 1 : 0,
+                 folder && folder[0] ? folder : "(default)");
 
     if (atx_chooser_active()) {
+        atx_ui_debug("portal: request rejected, chooser already active");
         reply_paths(invocation, NULL);
         g_free(folder);
         if (opts) g_variant_unref(opts);
@@ -197,6 +205,12 @@ static void handle_file_method(Portal *p, GVariant *parameters,
         .multiple = multiple && mode == ATX_CHOOSER_FILE,
     };
     char **paths = atx_chooser_run_paths(&o);
+    size_t npaths = 0;
+    if (paths)
+        while (paths[npaths]) npaths++;
+    atx_ui_debug("portal: %s result=%zu path=%s",
+                 save ? "SaveFile" : "OpenFile", npaths,
+                 npaths > 0 && paths && paths[0] ? paths[0] : "(canceled)");
     reply_paths(invocation, paths);
     g_strfreev(paths);
 
@@ -237,6 +251,7 @@ static void on_name_lost(GDBusConnection *connection, const gchar *name,
     (void)name;
     Portal *p = user_data;
     if (!p) return;
+    atx_ui_debug("portal: bus name lost (%s)", name ? name : "");
     p->owns_name = false;
     p->name_lost = true;
     if (p->standalone) gtk_main_quit();
@@ -248,6 +263,7 @@ static void on_name_acquired(GDBusConnection *connection, const gchar *name,
     (void)name;
     Portal *p = user_data;
     if (p) {
+        atx_ui_debug("portal: bus name acquired (%s)", name ? name : "");
         p->owns_name = true;
         p->name_lost = false;
     }
@@ -267,10 +283,15 @@ static void portal_free(Portal *p) {
 static int portal_start(const AtxDirs *dirs, const AtxConfig *cfg,
                         bool standalone) {
     if (g_portal) return 0;
-    if (!g_getenv("DBUS_SESSION_BUS_ADDRESS")) return -1;
+    if (!g_getenv("DBUS_SESSION_BUS_ADDRESS")) {
+        atx_ui_debug("portal: no session bus");
+        return -1;
+    }
     GError *err = NULL;
     GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
     if (!conn) {
+        atx_ui_debug("portal: session bus connect failed: %s",
+                     err && err->message ? err->message : "error");
         if (err) g_clear_error(&err);
         return -1;
     }
@@ -311,6 +332,8 @@ static int portal_start(const AtxDirs *dirs, const AtxConfig *cfg,
     p->owner_id = g_bus_own_name_on_connection(
         p->conn, ATX_PORTAL_NAME, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
         on_name_acquired, on_name_lost, p, NULL);
+    atx_ui_debug("portal: registering %s standalone=%d", ATX_PORTAL_NAME,
+                 standalone ? 1 : 0);
     g_portal = p;
     return 0;
 }
@@ -334,7 +357,11 @@ int atx_portal_run(void) {
     AtxDirs dirs;
     AtxError err;
     atx_error_clear(&err);
-    if (atx_dirs_init(&dirs, &err) != 0) return 1;
+    if (atx_dirs_init(&dirs, &err) != 0) {
+        atx_ui_debug("portal: dirs init failed: %s",
+                     err.message[0] ? err.message : "error");
+        return 1;
+    }
     AtxConfig cfg;
     if (atx_config_load(&cfg, &dirs, &err) != 0) {
         atx_config_init(&cfg);
@@ -342,6 +369,7 @@ int atx_portal_run(void) {
     }
     atx_ui_install_theme(&cfg);
     if (portal_start(&dirs, &cfg, true) != 0) {
+        atx_ui_debug("portal: start failed");
         atx_dirs_free(&dirs);
         return 1;
     }

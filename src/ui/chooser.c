@@ -13,6 +13,7 @@
 #include "fs/scan.h"
 #include "model/foldericons.h"
 #include "model/places.h"
+#include "ui/debug.h"
 #include "ui/fileview.h"
 
 typedef struct {
@@ -662,6 +663,10 @@ char **atx_chooser_run_paths(const AtxChooserOptions *opts) {
     const char *initial_path = opts->initial_path;
     AtxChooserMode mode = opts->mode;
     const char *accept_label = opts->accept_label;
+    atx_ui_debug("chooser: open title=%s mode=%d initial=%s multiple=%d",
+                 title ? title : "", (int)mode,
+                 initial_path ? initial_path : "(default)",
+                 opts->multiple ? 1 : 0);
     Chooser *ch = g_new0(Chooser, 1);
     g_atomic_int_set(&ch->refs, 1);
     ch->dirs = dirs;
@@ -860,6 +865,12 @@ char **atx_chooser_run_paths(const AtxChooserOptions *opts) {
     if (active_chooser == ch) active_chooser = NULL;
     if (resp == GTK_RESPONSE_ACCEPT && !ch->destroying)
         result = ch_collect_paths(ch);
+    size_t nresult = 0;
+    if (result)
+        while (result[nresult]) nresult++;
+    atx_ui_debug("chooser: closed response=%d paths=%zu path=%s", resp,
+                 nresult,
+                 nresult > 0 && result && result[0] ? result[0] : "(none)");
     ch->destroying = true;
     ch->gen++;
     gtk_widget_destroy(d);
