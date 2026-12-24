@@ -21,6 +21,9 @@ typedef struct {
     char *path;
     AtxPlaceKind kind;
     bool external; /* removable media / under /media, /run/media or /mnt */
+    bool mounted;  /* false for a detected partition that is not mounted yet */
+    char *device;  /* e.g. /dev/sda3 for mount/partition entries */
+    char *fstype;  /* filesystem type reported by the kernel/udev */
 } AtxPlace;
 
 typedef struct {

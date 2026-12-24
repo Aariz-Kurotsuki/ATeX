@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "core/config.h"
@@ -119,6 +120,11 @@ static char *ui_single_selected_path(AtxUi *ui);
 static void ui_reload_css(const AtxUi *ui);
 static void ui_apply_appearance(AtxUi *ui);
 static void ui_apply_sidebar_width(AtxUi *ui);
+static void ui_sidebar_populate(AtxUi *ui);
+static void ui_mount_device(AtxUi *ui, const char *device, const char *fstype,
+                            const char *target);
+static void ui_open_admin_window(AtxUi *ui, const char *path);
+static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data);
 
 static char *display_for_path(const char *path, const char *home) {
     if (!path) return g_strdup("");
@@ -1812,6 +1818,16 @@ static void ui_ctx_refresh(GtkMenuItem *item, gpointer data) {
     ui_reload(data);
 }
 
+static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = NULL;
+    if (item)
+        path = g_object_get_data(G_OBJECT(item), "atx-admin-path");
+    if (!path && ui) path = ui->ctx_target;
+    if (!path && ui) path = ui->nav.current;
+    if (ui && path) ui_open_admin_window(ui, path);
+}
+
 static void ui_ctx_open_terminal(GtkMenuItem *item, gpointer data) {
     (void)item;
     AtxUi *ui = data;
@@ -2158,6 +2174,10 @@ static void ui_show_empty_context_menu(AtxUi *ui) {
     g_signal_connect(term, "activate", G_CALLBACK(ui_ctx_open_terminal), ui);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), term);
 
+    GtkWidget *admin = gtk_menu_item_new_with_label("Open as Administrator");
+    g_signal_connect(admin, "activate", G_CALLBACK(ui_ctx_open_admin), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), admin);
+
     GtkWidget *hidden = gtk_check_menu_item_new_with_label("Show Hidden Files");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(hidden),
                                    ui->cfg.show_hidden);
@@ -2235,6 +2255,15 @@ static void ui_show_context_menu(AtxUi *ui, double x, double y,
             gtk_menu_shell_append(GTK_MENU_SHELL(esub), choose);
             gtk_menu_item_set_submenu(GTK_MENU_ITEM(extract), esub);
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), extract);
+        }
+        if (is_dir) {
+            GtkWidget *admin = gtk_menu_item_new_with_label(
+                "Open as Administrator");
+            g_object_set_data_full(G_OBJECT(admin), "atx-admin-path",
+                                   g_strdup(ui->ctx_target), g_free);
+            g_signal_connect(admin, "activate",
+                             G_CALLBACK(ui_ctx_open_admin), ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), admin);
         }
         GtkWidget *sep = gtk_separator_menu_item_new();
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), sep);
@@ -2400,6 +2429,248 @@ static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
     return FALSE;
 }
 
+/* ---------------- privileged actions ---------------- */
+
+typedef struct {
+    AtxUi *ui;
+    char *device;
+    char *fstype;
+    char *target;
+    bool via_udisks;
+} UiMountTask;
+
+static void ui_mount_task_free(UiMountTask *t) {
+    if (!t) return;
+    g_free(t->device);
+    g_free(t->fstype);
+    g_free(t->target);
+    g_free(t);
+}
+
+static void ui_rebuild_places(AtxUi *ui) {
+    if (!ui) return;
+    AtxError err;
+    atx_error_clear(&err);
+    AtxPlaces fresh;
+    memset(&fresh, 0, sizeof fresh);
+    if (atx_places_build(&ui->dirs, &fresh, &err) == 0) {
+        atx_places_free(&ui->places);
+        ui->places = fresh;
+    } else {
+        atx_error_clear(&err);
+    }
+    ui_sidebar_populate(ui);
+}
+
+static const AtxPlace *ui_place_for_device(const AtxUi *ui, const char *device) {
+    if (!ui || !device) return NULL;
+    for (size_t i = 0; i < ui->places.count; i++) {
+        const AtxPlace *p = &ui->places.items[i];
+        if (p->mounted && p->device && strcmp(p->device, device) == 0)
+            return p;
+    }
+    return NULL;
+}
+
+static void ui_mount_child(GPid pid, gint status, gpointer data);
+
+static bool ui_spawn_mount(const UiMountTask *task, bool via_udisks) {
+    AtxUi *ui = task->ui;
+    if (!ui || !task->device) return false;
+    GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+    if (via_udisks) {
+        char *ud = g_find_program_in_path("udisksctl");
+        if (!ud) {
+            g_ptr_array_free(argv, TRUE);
+            return false;
+        }
+        g_ptr_array_add(argv, ud);
+        g_ptr_array_add(argv, g_strdup("mount"));
+        g_ptr_array_add(argv, g_strdup("-b"));
+        g_ptr_array_add(argv, g_strdup(task->device));
+    } else {
+        char *pk = g_find_program_in_path("pkexec");
+        char *mp = g_find_program_in_path("mount");
+        if (!pk || !mp) {
+            g_free(pk);
+            g_free(mp);
+            g_ptr_array_free(argv, TRUE);
+            return false;
+        }
+        if (!task->target || !g_file_test(task->target, G_FILE_TEST_IS_DIR)) {
+            g_free(pk);
+            g_free(mp);
+            g_ptr_array_free(argv, TRUE);
+            return false;
+        }
+        g_ptr_array_add(argv, pk);
+        g_ptr_array_add(argv, mp);
+        g_ptr_array_add(argv, g_strdup("-t"));
+        g_ptr_array_add(argv, g_strdup(task->fstype && task->fstype[0]
+                                           ? task->fstype
+                                           : "auto"));
+        g_ptr_array_add(argv, g_strdup(task->device));
+        g_ptr_array_add(argv, g_strdup(task->target));
+    }
+    g_ptr_array_add(argv, NULL);
+    GError *gerr = NULL;
+    GPid pid = 0;
+    if (!g_spawn_async(NULL, (char **)argv->pdata, NULL,
+                       G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &gerr)) {
+        if (gerr) g_error_free(gerr);
+        g_ptr_array_free(argv, TRUE);
+        return false;
+    }
+    g_ptr_array_free(argv, TRUE);
+    UiMountTask *watch = g_new0(UiMountTask, 1);
+    watch->ui = task->ui;
+    watch->device = g_strdup(task->device);
+    watch->fstype = g_strdup(task->fstype);
+    watch->target = g_strdup(task->target);
+    watch->via_udisks = via_udisks;
+    g_child_watch_add(pid, ui_mount_child, watch);
+    return true;
+}
+
+static void ui_mount_child(GPid pid, gint status, gpointer data) {
+    UiMountTask *task = data;
+    AtxUi *ui = task->ui;
+    g_spawn_close_pid(pid);
+    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!ok && task->via_udisks) {
+        /* udisksctl may be installed without udisksd; try pkexec mount. */
+        UiMountTask fallback = *task;
+        fallback.via_udisks = false;
+        if (ui_spawn_mount(&fallback, false)) {
+            ui_set_status(ui, NULL, "Waiting for administrator authentication");
+            ui_mount_task_free(task);
+            return;
+        }
+    }
+    if (ui && !ui->destroying) {
+        if (ok) {
+            ui_rebuild_places(ui);
+            const AtxPlace *mounted = ui_place_for_device(ui, task->device);
+            if (mounted) {
+                ui_navigate_at(ui, mounted->path);
+                ui_set_status(ui, NULL, "Partition mounted");
+            } else {
+                ui_reload(ui);
+                ui_set_status(ui, NULL, "Partition mounted");
+            }
+        } else {
+            char msg[512];
+            snprintf(msg, sizeof msg,
+                     "Could not mount %s. Administrator authentication may "
+                     "have been cancelled, or the filesystem is not supported.",
+                     task->device ? task->device : "the partition");
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+            ui_set_status(ui, NULL, "Mount failed");
+        }
+    }
+    ui_mount_task_free(task);
+}
+
+static void ui_mount_device(AtxUi *ui, const char *device, const char *fstype,
+                            const char *target) {
+    if (!ui || !device || !device[0]) return;
+    UiMountTask *task = g_new0(UiMountTask, 1);
+    task->ui = ui;
+    task->device = g_strdup(device);
+    task->fstype = g_strdup(fstype ? fstype : "");
+    task->target = g_strdup(target ? target : "");
+    char *ud = g_find_program_in_path("udisksctl");
+    bool have_ud = ud != NULL;
+    g_free(ud);
+    task->via_udisks = have_ud;
+    if (task->target[0] && !g_file_test(task->target, G_FILE_TEST_IS_DIR))
+        g_mkdir_with_parents(task->target, 0755);
+    if (!ui_spawn_mount(task, have_ud)) {
+        if (have_ud && ui_spawn_mount(task, false)) {
+            task->via_udisks = false;
+        } else {
+            ui_mount_task_free(task);
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                            "Cannot start mounting: udisksctl or pkexec is "
+                            "not available.");
+            return;
+        }
+    }
+    ui_mount_task_free(task);
+    ui_set_status(ui, NULL, "Mounting partition…");
+}
+
+/* Run the GUI executable with the given directory. Signals are inherited
+ * by G_SPAWN_DEFAULT (we add our child watch ourselves). */
+static bool ui_spawn_elevated(AtxUi *ui, const char *path, bool report) {
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) {
+        if (report)
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                            "Cannot locate the ATEX executable.");
+        return false;
+    }
+    exe[n] = 0;
+    const char *dir = (path && path[0]) ? path : (ui && ui->nav.current ? ui->nav.current : "/");
+    GPtrArray *argv = g_ptr_array_new();
+    if (geteuid() == 0) {
+        g_ptr_array_add(argv, g_strdup(exe));
+        g_ptr_array_add(argv, g_strdup(dir));
+    } else {
+        char *pk = g_find_program_in_path("pkexec");
+        if (!pk) {
+            g_ptr_array_free(argv, TRUE);
+            if (report)
+                ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                                "Administrator access needs pkexec (polkit).");
+            return false;
+        }
+        char *envbin = g_find_program_in_path("env");
+        if (!envbin) {
+            g_free(pk);
+            g_ptr_array_free(argv, TRUE);
+            if (report)
+                ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                                "Administrator access requires env and pkexec.");
+            return false;
+        }
+        g_ptr_array_add(argv, pk);
+        g_ptr_array_add(argv, envbin);
+        static const char *const env_names[] = {
+            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+            "LANG", "LC_ALL"
+        };
+        for (size_t i = 0; i < G_N_ELEMENTS(env_names); i++) {
+            const char *v = getenv(env_names[i]);
+            if (v && v[0])
+                g_ptr_array_add(argv, g_strdup_printf("%s=%s", env_names[i], v));
+        }
+        g_ptr_array_add(argv, g_strdup(exe));
+        g_ptr_array_add(argv, g_strdup(dir));
+    }
+    g_ptr_array_add(argv, NULL);
+    GError *gerr = NULL;
+    gboolean ok = g_spawn_async(dir, (char **)argv->pdata, NULL,
+                                G_SPAWN_DEFAULT, NULL, NULL, NULL, &gerr);
+    g_ptr_array_free(argv, TRUE);
+    if (!ok) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "Cannot open administrator window: %s",
+                 gerr ? gerr->message : "unknown error");
+        if (report) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+        if (gerr) g_error_free(gerr);
+        return false;
+    }
+    if (ui) ui_set_status(ui, NULL, "Opened administrator window");
+    return true;
+}
+
+static void ui_open_admin_window(AtxUi *ui, const char *path) {
+    (void)ui_spawn_elevated(ui, path, true);
+}
+
 /* ---------------- sidebar ---------------- */
 
 static void ui_sidebar_activate(GtkListBox *box, GtkListBoxRow *row,
@@ -2408,6 +2679,13 @@ static void ui_sidebar_activate(GtkListBox *box, GtkListBoxRow *row,
     AtxUi *ui = data;
     const char *path = g_object_get_data(G_OBJECT(row), "atx-path");
     if (!path) return;
+    if (g_object_get_data(G_OBJECT(row), "atx-unmounted")) {
+        ui_mount_device(
+            ui, g_object_get_data(G_OBJECT(row), "atx-mount-device"),
+            g_object_get_data(G_OBJECT(row), "atx-mount-fstype"),
+            g_object_get_data(G_OBJECT(row), "atx-mount-target"));
+        return;
+    }
     AtxPlaceKind kind =
         (AtxPlaceKind)GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "atx-kind"));
     bool full_home = g_object_get_data(G_OBJECT(row), "atx-home-full") != NULL;
@@ -2454,8 +2732,11 @@ typedef struct {
     char *path;
     char *label;
     char *icon;
+    char *device;
+    char *fstype;
     AtxPlaceKind kind;
     int def_cat;
+    bool mounted;
 } SbCatItem;
 
 static void sb_item_free(gpointer p) {
@@ -2464,6 +2745,8 @@ static void sb_item_free(gpointer p) {
     g_free(it->path);
     g_free(it->label);
     g_free(it->icon);
+    g_free(it->device);
+    g_free(it->fstype);
     g_free(it);
 }
 
@@ -2493,6 +2776,7 @@ static SbCatItem *sb_catalog_add(GPtrArray *items, const char *path,
     it->icon = g_strdup(icon ? icon : "folder-symbolic");
     it->kind = kind;
     it->def_cat = def_cat;
+    it->mounted = true;
     g_ptr_array_add(items, it);
     return it;
 }
@@ -2524,8 +2808,6 @@ static bool gvfs_name_is_network(const char *name) {
     }
     return true;
 }
-
-static void ui_sidebar_populate(AtxUi *ui);
 
 static void ui_sidebar_catalog_gvfs(GPtrArray *items, bool network,
                                     const char *icon, int cat) {
@@ -2573,10 +2855,17 @@ static GPtrArray *ui_sidebar_catalog(AtxUi *ui) {
             sb_catalog_add(items, p->path, p->label, icon, p->kind,
                            ATX_SB_CAT_MAIN);
         } else if (p->kind == ATX_PLACE_MOUNT) {
-            sb_catalog_add(items, p->path, p->label,
-                           "drive-removable-media-symbolic", ATX_PLACE_MOUNT,
-                           p->external ? ATX_SB_CAT_EXTERNAL
-                                       : ATX_SB_CAT_THISPC);
+            SbCatItem *it = sb_catalog_add(
+                items, p->path, p->label,
+                p->mounted ? "drive-removable-media-symbolic"
+                           : "drive-harddisk-symbolic",
+                ATX_PLACE_MOUNT,
+                p->external ? ATX_SB_CAT_EXTERNAL : ATX_SB_CAT_THISPC);
+            if (it) {
+                it->mounted = p->mounted;
+                it->device = g_strdup(p->device);
+                it->fstype = g_strdup(p->fstype);
+            }
         }
     }
     ui_sidebar_catalog_gvfs(items, false, "multimedia-player-symbolic",
@@ -3006,7 +3295,9 @@ static GPtrArray **ui_sidebar_ordered(AtxUi *ui, GPtrArray *items) {
                                 xdg_icon_for_label(base), ATX_PLACE_BOOKMARK,
                                 si->cat);
         }
-        if (!it || !ui_path_is_dir(it->path)) continue;
+        if (!it || (it->mounted ? !ui_path_is_dir(it->path)
+                                : !(it->device && it->device[0])))
+            continue;
         if (g_hash_table_contains(placed, it->path)) continue;
         if (atx_sidebar_is_hidden(&ui->sb_layout, it->path)) continue;
         g_ptr_array_add(lists[si->cat], it);
@@ -3016,7 +3307,9 @@ static GPtrArray **ui_sidebar_ordered(AtxUi *ui, GPtrArray *items) {
         SbCatItem *it = g_ptr_array_index(items, i);
         if (g_hash_table_contains(placed, it->path)) continue;
         if (it->def_cat < 0 || it->def_cat >= ATX_SB_CAT_COUNT) continue;
-        if (!ui_path_is_dir(it->path)) continue;
+        if (it->mounted ? !ui_path_is_dir(it->path)
+                        : !(it->device && it->device[0]))
+            continue;
         if (atx_sidebar_is_hidden(&ui->sb_layout, it->path)) continue;
         g_ptr_array_add(lists[it->def_cat], it);
         g_hash_table_add(placed, it->path);
@@ -3027,8 +3320,26 @@ static GPtrArray **ui_sidebar_ordered(AtxUi *ui, GPtrArray *items) {
 
 static void ui_sidebar_add_item_row(AtxUi *ui, SbCatItem *it, int cat) {
     bool is_home = it->kind == ATX_PLACE_HOME;
-    ui_sidebar_add_row(ui, it->label, it->icon, it->path, it->kind, true,
-                       false, cat, true, is_home, is_home ? 1 : 0);
+    GtkWidget *row = ui_sidebar_add_row(
+        ui, it->label, it->icon, it->path, it->kind, true, false, cat,
+        it->mounted, is_home, is_home ? 1 : 0);
+    if (!it->mounted && it->device && it->device[0]) {
+        g_object_set_data(G_OBJECT(row), "atx-unmounted", GINT_TO_POINTER(1));
+        g_object_set_data_full(G_OBJECT(row), "atx-mount-device",
+                               g_strdup(it->device), g_free);
+        g_object_set_data_full(G_OBJECT(row), "atx-mount-fstype",
+                               g_strdup(it->fstype ? it->fstype : ""),
+                               g_free);
+        g_object_set_data_full(G_OBJECT(row), "atx-mount-target",
+                               g_strdup(it->path), g_free);
+        char *tip = g_strdup_printf("Unmounted %s (%s) \xe2\x80\x94 click to mount",
+                                    it->device,
+                                    (it->fstype && it->fstype[0])
+                                        ? it->fstype
+                                        : "unknown filesystem");
+        gtk_widget_set_tooltip_text(row, tip);
+        g_free(tip);
+    }
 }
 
 static void ui_sidebar_populate(AtxUi *ui) {
@@ -3160,6 +3471,14 @@ static void ui_more_reset_sidebar(GtkMenuItem *item, gpointer data) {
     ui_set_status(ui, NULL, "Sidebar reset");
 }
 
+static void ui_sidebar_ctx_mount(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    if (!item) return;
+    ui_mount_device(ui, g_object_get_data(G_OBJECT(item), "atx-mount-device"),
+                    g_object_get_data(G_OBJECT(item), "atx-mount-fstype"),
+                    g_object_get_data(G_OBJECT(item), "atx-mount-target"));
+}
+
 static gboolean ui_sidebar_context(GtkWidget *widget, GdkEventButton *ev,
                                    gpointer data) {
     AtxUi *ui = data;
@@ -3183,10 +3502,42 @@ static gboolean ui_sidebar_context(GtkWidget *widget, GdkEventButton *ev,
         g_object_get_data(G_OBJECT(row), "atx-kind"));
     bool movable = g_object_get_data(G_OBJECT(row), "atx-movable") != NULL;
     bool full_home = g_object_get_data(G_OBJECT(row), "atx-home-full") != NULL;
+    bool unmounted = g_object_get_data(G_OBJECT(row), "atx-unmounted") != NULL;
     g_free(ui->ctx_target);
     ui->ctx_target = g_strdup(path);
 
     GtkWidget *menu = gtk_menu_new();
+    if (unmounted) {
+        const char *device = g_object_get_data(G_OBJECT(row),
+                                               "atx-mount-device");
+        const char *fstype = g_object_get_data(G_OBJECT(row),
+                                               "atx-mount-fstype");
+        const char *target = g_object_get_data(G_OBJECT(row),
+                                               "atx-mount-target");
+        char *label = g_strdup_printf("Mount %s",
+                                      device ? device : path);
+        GtkWidget *mount = gtk_menu_item_new_with_label(label);
+        g_free(label);
+        g_object_set_data_full(G_OBJECT(mount), "atx-mount-device",
+                               g_strdup(device ? device : ""), g_free);
+        g_object_set_data_full(G_OBJECT(mount), "atx-mount-fstype",
+                               g_strdup(fstype ? fstype : ""), g_free);
+        g_object_set_data_full(G_OBJECT(mount), "atx-mount-target",
+                               g_strdup(target ? target : ""), g_free);
+        g_signal_connect(mount, "activate",
+                         G_CALLBACK(ui_sidebar_ctx_mount), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mount);
+        GtkWidget *copy_path = gtk_menu_item_new_with_label("Copy Mount Path");
+        g_object_set_data_full(G_OBJECT(copy_path), "atx-copy-path",
+                               g_strdup(path), g_free);
+        g_signal_connect(copy_path, "activate",
+                         G_CALLBACK(ui_sidebar_ctx_copy_path), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy_path);
+        gtk_widget_show_all(menu);
+        gtk_menu_attach_to_widget(GTK_MENU(menu), widget, NULL);
+        gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)ev);
+        return TRUE;
+    }
     GtkWidget *open = gtk_menu_item_new_with_label("Open");
     g_object_set_data_full(G_OBJECT(open), "atx-open-path", g_strdup(path),
                            g_free);
@@ -3217,6 +3568,12 @@ static gboolean ui_sidebar_context(GtkWidget *widget, GdkEventButton *ev,
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), pin);
     }
     if (is_dir && kind != ATX_PLACE_TRASH) {
+        GtkWidget *admin = gtk_menu_item_new_with_label("Open as Administrator");
+        g_object_set_data_full(G_OBJECT(admin), "atx-admin-path",
+                               g_strdup(path), g_free);
+        g_signal_connect(admin, "activate",
+                         G_CALLBACK(ui_ctx_open_admin), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), admin);
         bool fav = atx_fav_contains(&ui->fav, path);
         GtkWidget *favitem = gtk_menu_item_new_with_label(
             fav ? "Remove from Favorites" : "Add to Favorites");
@@ -4232,6 +4589,12 @@ static void ui_more_new_window(GtkMenuItem *item, gpointer data) {
     ui_new_window(NULL, data);
 }
 
+static void ui_more_open_admin(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (ui) ui_open_admin_window(ui, ui->nav.current);
+}
+
 static void ui_more_about(GtkMenuItem *item, gpointer data) {
     (void)item;
     ui_show_message(data, GTK_MESSAGE_INFO, "ATEX",
@@ -4410,20 +4773,22 @@ static void ui_reload_css(const AtxUi *ui) {
     }
     g_string_append_printf(
         css,
-        ".atex-window { background-color: %s; color: @atex_text_color; }\n"
-        "headerbar.atex-header { min-height: 36px; padding: 4px 8px 0 8px; background-color: %s; background-image: none; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        "window.atex-window, window.atex-window.background, .atex-window { background-color: @atex_bg_color; background-image: none; color: @atex_text_color; }\n"
+        ".atex-window > box { background-color: @atex_bg_color; }\n"
+        ".atex-window paned, .atex-window paned > box { background-color: transparent; }\n"
+        "headerbar.atex-header { min-height: 36px; padding: 4px 8px 0 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; border-bottom: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
         ".atex-tab { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); border-bottom: none; border-radius: 8px 8px 0 0; padding: 3px 6px; }\n"
         ".atex-tab button { padding: 2px 6px; min-height: 20px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
         ".atex-tab button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
         ".atex-tab-close { padding: 2px 4px; min-width: 16px; min-height: 16px; }\n"
-        ".atex-navrow { padding: 6px 8px 4px 8px; background-color: %s; color: @atex_text_color; }\n"
+        ".atex-navrow { padding: 6px 8px 4px 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; box-shadow: none; }\n"
         ".atex-navrow button { padding: 4px; min-width: 22px; min-height: 22px; background-image: none; background-color: transparent; color: @atex_text_color; border: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
         ".atex-navrow button:hover { background-color: alpha(@atex_accent_color, 0.24); border-radius: 6px; }\n"
         ".atex-addr { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); border-radius: 8px; padding: 0 4px; min-height: 30px; }\n"
         ".atex-addr scrolledwindow, .atex-addr viewport { background: transparent; border: none; }\n"
         ".atex-addr scrolledwindow button, .atex-addr button { padding: 2px 6px; min-height: 22px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
         ".atex-addr button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
-        ".atex-cmdbar { padding: 4px 8px 6px 8px; background-color: %s; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        ".atex-cmdbar { padding: 4px 8px 6px 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; border-bottom: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
         ".atex-cmdbar button, .atex-cmdbar menubutton > button { padding: 4px 8px; min-height: 22px; border-radius: 6px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
         ".atex-cmdbar button label, .atex-cmdbar menubutton > button label { color: @atex_text_color; }\n"
         ".atex-cmdbar button:hover, .atex-cmdbar menubutton > button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
@@ -4432,18 +4797,26 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-cmdbar button:disabled label { color: alpha(@atex_text_color, 0.45); }\n"
         ".atex-cmdbar menubutton arrow { color: @atex_text_color; }\n"
         ".atex-cmdbar separator { background-color: alpha(@atex_border_color, 0.6); }\n"
-        ".atex-sidebar-scroll, .atex-sidebar-scroll viewport { background-color: @atex_sidebar_color; }\n"
-        ".atex-sidebar { background: @atex_sidebar_color; color: @atex_text_color; padding: 4px 0; }\n"
-        ".atex-sidebar row { padding: 0; margin: 0 6px; border-radius: 6px; }\n"
-        ".atex-sidebar row:selected { background: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
+        ".atex-sidebar-scroll { background-color: @atex_sidebar_color; background-image: none; border: none; box-shadow: none; }\n"
+        ".atex-sidebar-scroll viewport, .atex-sidebar-scroll list { background-color: @atex_sidebar_color; background-image: none; }\n"
+        ".atex-sidebar { background-color: @atex_sidebar_color; background-image: none; color: @atex_text_color; padding: 4px 0; border: none; }\n"
+        ".atex-sidebar row { background-color: transparent; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 6px; border-radius: 6px; color: @atex_text_color; }\n"
+        ".atex-sidebar row:hover { background-color: alpha(@atex_accent_color, 0.12); color: @atex_text_color; }\n"
+        ".atex-sidebar row:selected { background-color: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
+        ".atex-sidebar row:selected:hover { background-color: alpha(@atex_accent_color, 0.28); color: @atex_text_color; }\n"
+        ".atex-sidebar row label { color: @atex_text_color; }\n"
         ".atex-sidebar row:selected label { color: @atex_text_color; }\n"
+        ".atex-sidebar separator { background-color: alpha(@atex_border_color, 0.55); background-image: none; min-height: 1px; margin: 4px 12px; }\n"
         ".atex-sidebar scrolledwindow, .atex-sidebar viewport { background: transparent; }\n"
         ".atex-side-head { font-weight: bold; }\n"
         ".atex-sidebar row.drop-above { box-shadow: inset 0 2px 0 0 @atex_accent_color; }\n"
         ".atex-sidebar row.drop-below { box-shadow: inset 0 -2px 0 0 @atex_accent_color; }\n"
         ".atex-sidebar row.drop-into { background: alpha(@atex_accent_color, 0.18); }\n"
-        ".atex-window paned > separator { background-color: @atex_border_color; }\n"
-        ".atex-status { padding: 3px 10px; background-color: @atex_header_color; color: @atex_text_color; border-top: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        ".atex-window paned > separator { min-width: 1px; background-color: @atex_border_color; background-image: none; border: none; }\n"
+        ".atex-status { padding: 3px 10px; background-color: @atex_header_color; background-image: none; color: @atex_text_color; border: none; border-top: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
+        ".atex-window scrollbar, .atex-sidebar-scroll scrollbar { background-color: transparent; border: none; box-shadow: none; }\n"
+        ".atex-window scrollbar slider, .atex-sidebar-scroll scrollbar slider { background-color: alpha(@atex_text_color, 0.26); border: none; border-radius: 999px; min-width: 6px; min-height: 24px; margin: 3px; }\n"
+        ".atex-window scrollbar slider:hover, .atex-sidebar-scroll scrollbar slider:hover { background-color: alpha(@atex_text_color, 0.42); }\n"
         ".atex-search { min-width: 200px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); box-shadow: none; }\n"
         ".atex-search image { color: alpha(@atex_text_color, 0.75); }\n"
         ".atex-search placeholder, .atex-search entry placeholder { color: alpha(@atex_text_color, 0.55); }\n"
@@ -4461,8 +4834,28 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-dialog button { background-image: none; background-color: @atex_header_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; text-shadow: none; }\n"
         ".atex-dialog button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
         ".atex-dialog button:checked { background-color: alpha(@atex_accent_color, 0.35); }\n"
-        ".atex-dialog colorbutton button { padding: 2px; }\n",
-        glass ? "transparent" : "@atex_bg_color", bar_bg, bar_bg, bar_bg);
+        ".atex-dialog colorbutton button { padding: 2px; }\n"
+        "menu, .menu, .context-menu { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; padding: 5px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
+        "menu menuitem { background-color: transparent; background-image: none; color: @atex_text_color; padding: 6px 12px; margin: 1px 0; border-radius: 5px; box-shadow: none; text-shadow: none; }\n"
+        "menu menuitem label { color: @atex_text_color; }\n"
+        "menu menuitem:hover, menu menuitem:selected, menu menuitem:focus { background-color: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
+        "menu menuitem:hover label, menu menuitem:selected label, menu menuitem:focus label { color: @atex_text_color; }\n"
+        "menu menuitem:disabled, menu menuitem:disabled label { color: alpha(@atex_text_color, 0.42); }\n"
+        "menu menuitem arrow { color: @atex_text_color; }\n"
+        "menu menuitem check, menu menuitem radio { color: @atex_text_color; }\n"
+        "menu separator { background-color: alpha(@atex_border_color, 0.55); background-image: none; min-height: 1px; margin: 4px 8px; }\n"
+        "popover.background, popover { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 10px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
+        "popover.background > box, popover.background > stack, popover.background scrolledwindow, popover.background viewport, popover scrolledwindow, popover viewport { background-color: transparent; color: @atex_text_color; }\n"
+        "popover list, popover listbox { background-color: transparent; color: @atex_text_color; }\n"
+        "popover row { background-color: transparent; color: @atex_text_color; padding: 6px 10px; border-radius: 6px; }\n"
+        "popover row:hover, popover row:selected { background-color: alpha(@atex_accent_color, 0.20); color: @atex_text_color; }\n"
+        "popover row label, popover row:hover label, popover row:selected label { color: @atex_text_color; }\n"
+        "popover separator { background-color: alpha(@atex_border_color, 0.55); min-height: 1px; }\n"
+        "combobox window.popup, window.popup, .popup-menu { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; }\n"
+        "combobox window.popup menuitem, window.popup menuitem { padding: 6px 10px; color: @atex_text_color; }\n"
+        "tooltip, tooltip.background { background-color: @atex_header_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 6px; }\n"
+        "tooltip label, tooltip * { color: @atex_text_color; }\n",
+        bar_bg, bar_bg, bar_bg);
     if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
         g_string_append(
             css,
@@ -4599,7 +4992,6 @@ static void ui_build_window(AtxUi *ui) {
     /* Row 2: navigation arrows + breadcrumb address bar + search */
     GtkWidget *nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     ui->navrow = nav;
-    gtk_container_set_border_width(GTK_CONTAINER(nav), 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(nav),
                                 "atex-navrow");
     ui->back_btn = ui_icon_button("go-previous-symbolic", "<", "Back (Alt+Left)");
@@ -4672,7 +5064,6 @@ static void ui_build_window(AtxUi *ui) {
     /* Row 3: command bar */
     GtkWidget *cmd = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
     ui->cmdbar = cmd;
-    gtk_container_set_border_width(GTK_CONTAINER(cmd), 4);
     gtk_style_context_add_class(gtk_widget_get_style_context(cmd),
                                 "atex-cmdbar");
 
@@ -4809,6 +5200,8 @@ static void ui_build_window(AtxUi *ui) {
     ui_menu_add(more_menu, "Reset Sidebar", G_CALLBACK(ui_more_reset_sidebar),
                 ui);
     ui_menu_add(more_menu, "New window", G_CALLBACK(ui_more_new_window), ui);
+    ui_menu_add(more_menu, "Open as Administrator",
+                G_CALLBACK(ui_more_open_admin), ui);
     ui_menu_add(more_menu, "Settings", G_CALLBACK(ui_settings_open), ui);
     ui_menu_sep(more_menu);
     ui_menu_add(more_menu, "About ATEX", G_CALLBACK(ui_more_about), ui);
@@ -4870,7 +5263,6 @@ static void ui_build_window(AtxUi *ui) {
 
     /* Status bar */
     GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(status), 4);
     gtk_style_context_add_class(gtk_widget_get_style_context(status),
                                 "atex-status");
     ui->status_left = gtk_label_new("Ready");

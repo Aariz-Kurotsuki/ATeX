@@ -3,6 +3,7 @@
 #endif
 #include "model/places.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -59,6 +60,8 @@ static int add_place(AtxPlaces *places, const char *label, const char *path,
     }
     places->items = n;
     AtxPlace *p = &places->items[places->count];
+    memset(p, 0, sizeof *p);
+    p->mounted = true;
     p->label = dup_str(label, err);
     if (!p->label) return -1;
     p->path = dup_str(path, err);
@@ -386,6 +389,143 @@ static bool mount_is_external(const char *source, const char *mp) {
 }
 #endif
 
+#if defined(__linux__)
+static bool device_list_has(char **list, size_t count, const char *dev) {
+    if (!dev) return false;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i], dev) == 0) return true;
+    }
+    return false;
+}
+
+static int device_list_add(char ***list, size_t *count, const char *dev,
+                           AtxError *err) {
+    if (!dev || device_list_has(*list, *count, dev)) return 0;
+    char **n = realloc(*list, (*count + 1) * sizeof **list);
+    if (!n) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return -1;
+    }
+    *list = n;
+    (*list)[*count] = dup_str(dev, err);
+    if (!(*list)[*count]) return -1;
+    (*count)++;
+    return 0;
+}
+
+static void read_small_attr(const char *path, char *buf, size_t cap) {
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return;
+    }
+    buf[n] = '\0';
+    char *nl = strpbrk(buf, "\r\n");
+    if (nl) *nl = '\0';
+}
+
+/* Extract E:ID_FS_USAGE, E:ID_FS_TYPE and E:ID_FS_LABEL from a udev db file. */
+static bool udev_fs_info(const char *devname, char *fstype, size_t fstype_cap,
+                         char *label, size_t label_cap) {
+    char raw[32];
+    read_small_attr(devname, raw, sizeof raw);
+    if (!raw[0]) return false;
+    char path[128];
+    if (snprintf(path, sizeof path, "/run/udev/data/b%s", raw) >=
+        (int)sizeof path)
+        return false;
+    char *buf = read_optional_file(path, NULL);
+    if (!buf) return false;
+    fstype[0] = '\0';
+    label[0] = '\0';
+    const char *usage = NULL;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "E:ID_FS_USAGE=", 14) == 0)
+            usage = line + 14;
+        else if (strncmp(line, "E:ID_FS_TYPE=", 13) == 0)
+            snprintf(fstype, fstype_cap, "%s", line + 13);
+        else if (strncmp(line, "E:ID_FS_LABEL=", 14) == 0)
+            snprintf(label, label_cap, "%s", line + 14);
+        line = nl ? nl + 1 : NULL;
+    }
+    bool ok = usage && strcmp(usage, "filesystem") == 0 && fstype[0] &&
+              local_fs_type(fstype);
+    free(buf);
+    return ok;
+}
+
+/* List partition block devices that are formatted with a local filesystem
+ * but not mounted yet. They are shown in the sidebar and can be mounted by
+ * clicking them. Pure sysfs/udev reads, no subprocesses or polling. */
+static int load_unmounted_partitions(AtxPlaces *places, char **mounted,
+                                     size_t nmounted, AtxError *err) {
+    const char *user = getenv("USER");
+    if (!user || !user[0]) user = "user";
+    DIR *d = opendir("/sys/class/block");
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.') continue;
+        char partpath[256];
+        if (snprintf(partpath, sizeof partpath,
+                     "/sys/class/block/%s/partition", name) >=
+            (int)sizeof partpath)
+            continue;
+        if (access(partpath, F_OK) != 0) continue; /* whole disk, not a partition */
+        char dev[300];
+        if (snprintf(dev, sizeof dev, "/dev/%s", name) >= (int)sizeof dev)
+            continue;
+        if (device_list_has(mounted, nmounted, dev)) continue;
+        char devattr[300], fstype[64], label[128];
+        if (snprintf(devattr, sizeof devattr, "/sys/class/block/%s/dev", name) >=
+            (int)sizeof devattr)
+            continue;
+        if (!udev_fs_info(devattr, fstype, sizeof fstype, label,
+                          sizeof label))
+            continue;
+        char mp[512];
+        if (snprintf(mp, sizeof mp, "/run/media/%s/%s", user, name) >=
+            (int)sizeof mp)
+            continue;
+        if (has_path(places, mp)) continue;
+        char display[512];
+        int dn = label[0]
+                     ? snprintf(display, sizeof display, "%s (%s)", label, fstype)
+                     : snprintf(display, sizeof display, "%s (%s)", name, fstype);
+        if (dn < 0 || dn >= (int)sizeof display) {
+            display[sizeof display - 1] = 0;
+        }
+        size_t before = places->count;
+        int rc = add_place(places, display, mp, ATX_PLACE_MOUNT, err);
+        if (rc != 0) {
+            closedir(d);
+            return -1;
+        }
+        if (places->count > before) {
+            AtxPlace *pl = &places->items[places->count - 1];
+            pl->external = true;
+            pl->mounted = false;
+            pl->device = dup_str(dev, err);
+            pl->fstype = dup_str(fstype, err);
+            if (!pl->device || !pl->fstype) {
+                closedir(d);
+                return -1;
+            }
+        }
+    }
+    closedir(d);
+    return 0;
+}
+#endif
+
 static int load_mounts(AtxPlaces *places, AtxError *err) {
 #if defined(__linux__)
     char *buf = read_optional_file("/proc/self/mounts", err);
@@ -395,6 +535,8 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
         if (!buf) return (err && err->code == ATX_ERR_NOMEM) ? -1 : 0;
     }
     char *root_src = NULL;
+    char **mounted = NULL;
+    size_t nmounted = 0;
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
@@ -411,11 +553,20 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
             if (*p) *p++ = '\0';
         }
         if (nf >= 3 && local_fs_type(fields[2])) {
+            if (device_list_add(&mounted, &nmounted, fields[0], err) != 0) {
+                free(root_src);
+                free(buf);
+                for (size_t i = 0; i < nmounted; i++) free(mounted[i]);
+                free(mounted);
+                return -1;
+            }
             size_t mplen = strlen(fields[1]);
             char *mp = decode_mount_field(fields[1], mplen, err);
             if (!mp) {
                 free(root_src);
                 free(buf);
+                for (size_t i = 0; i < nmounted; i++) free(mounted[i]);
+                free(mounted);
                 return -1;
             }
             if (mp[0] == '/' && strcmp(mp, "/") == 0) {
@@ -432,18 +583,28 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
                     free(mp);
                     free(root_src);
                     free(buf);
+                    for (size_t i = 0; i < nmounted; i++) free(mounted[i]);
+                    free(mounted);
                     return -1;
                 }
                 bool ext = mount_is_external(fields[0], mp);
                 size_t before = places->count;
                 int rc = add_place(places, label, mp, ATX_PLACE_MOUNT, err);
-                if (rc == 0 && places->count > before)
-                    places->items[places->count - 1].external = ext;
+                if (rc == 0 && places->count > before) {
+                    AtxPlace *pl = &places->items[places->count - 1];
+                    pl->external = ext;
+                    pl->mounted = true;
+                    pl->device = dup_str(fields[0], err);
+                    pl->fstype = dup_str(fields[2], err);
+                    if (!pl->device || !pl->fstype) rc = -1;
+                }
                 free(label);
                 free(mp);
                 if (rc != 0) {
                     free(root_src);
                     free(buf);
+                    for (size_t i = 0; i < nmounted; i++) free(mounted[i]);
+                    free(mounted);
                     return -1;
                 }
             } else {
@@ -454,6 +615,10 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
     }
     free(root_src);
     free(buf);
+    int rc = load_unmounted_partitions(places, mounted, nmounted, err);
+    for (size_t i = 0; i < nmounted; i++) free(mounted[i]);
+    free(mounted);
+    return rc;
 #else
     (void)places;
     (void)err;
@@ -497,6 +662,8 @@ void atx_places_free(AtxPlaces *places) {
     for (size_t i = 0; i < places->count; i++) {
         free(places->items[i].label);
         free(places->items[i].path);
+        free(places->items[i].device);
+        free(places->items[i].fstype);
     }
     free(places->items);
     memset(places, 0, sizeof *places);

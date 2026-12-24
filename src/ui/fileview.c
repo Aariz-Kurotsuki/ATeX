@@ -115,13 +115,7 @@ G_DEFINE_TYPE(AtxFileView, atx_file_view, GTK_TYPE_BOX)
 #define ROW_H 26
 #define LIST_ROW_H 24
 #define HEADER_H 28
-#define QA_HEADER_H 44
-#define QA_TILE_H 88
-#define QA_TILE_MIN_W 300
-#define QA_ICON 72
-#define QA_SECT_HDR_H 38
-#define QA_EXTRA_ROW_H 34
-#define QA_SECT_EMPTY_H 28
+#define QA_TILE_MIN_W 230
 #define HOVER_FADE_IN_S 0.15
 #define HOVER_FADE_OUT_S 0.12
 
@@ -237,6 +231,44 @@ static bool view_is_quick_tiles(const AtxFileView *v) {
            !(v->filter && v->filter[0]);
 }
 
+static int qa_header_h(const AtxFileView *v) {
+    if (v && v->density == ATX_DENSITY_COMPACT) return 38;
+    if (v && v->density == ATX_DENSITY_COMFORTABLE) return 48;
+    return 44;
+}
+
+static int qa_icon(const AtxFileView *v) {
+    int sz = view_icon_size(v);
+    if (sz > 64) sz = 64;
+    if (sz < 36) sz = 36;
+    return sz;
+}
+
+static int qa_tile_h(const AtxFileView *v) {
+    int h = qa_icon(v) + 24;
+    if (v && v->density == ATX_DENSITY_COMPACT) h = qa_icon(v) + 18;
+    else if (v && v->density == ATX_DENSITY_COMFORTABLE) h = qa_icon(v) + 32;
+    return h;
+}
+
+static int qa_sect_hdr_h(const AtxFileView *v) {
+    if (v && v->density == ATX_DENSITY_COMPACT) return 34;
+    if (v && v->density == ATX_DENSITY_COMFORTABLE) return 44;
+    return 38;
+}
+
+static int qa_extra_row_h(const AtxFileView *v) {
+    if (v && v->density == ATX_DENSITY_COMPACT) return 28;
+    if (v && v->density == ATX_DENSITY_COMFORTABLE) return 40;
+    return 34;
+}
+
+static int qa_sect_empty_h(const AtxFileView *v) {
+    if (v && v->density == ATX_DENSITY_COMPACT) return 24;
+    if (v && v->density == ATX_DENSITY_COMFORTABLE) return 32;
+    return 28;
+}
+
 static int qa_cols(const AtxFileView *v, int width) {
     (void)v;
     int cols = width / QA_TILE_MIN_W;
@@ -259,10 +291,9 @@ typedef struct {
 
 static int qa_section_height(const AtxFileView *v, size_t count,
                              bool collapsed) {
-    (void)v;
-    if (collapsed) return QA_SECT_HDR_H;
-    if (count == 0) return QA_SECT_HDR_H + QA_SECT_EMPTY_H;
-    return QA_SECT_HDR_H + (int)count * QA_EXTRA_ROW_H + 8;
+    if (collapsed) return qa_sect_hdr_h(v);
+    if (count == 0) return qa_sect_hdr_h(v) + qa_sect_empty_h(v);
+    return qa_sect_hdr_h(v) + (int)count * qa_extra_row_h(v) + 8;
 }
 
 static void qa_geometry(const AtxFileView *v, int width, QaGeom *g) {
@@ -270,13 +301,13 @@ static void qa_geometry(const AtxFileView *v, int width, QaGeom *g) {
     size_t rows = 0;
     if (v->quick_access && v->mode == ATX_VIEW_GRID && v->nvis > 0)
         rows = (v->nvis + (size_t)cols - 1) / (size_t)cols;
-    int top = QA_HEADER_H + (int)rows * QA_TILE_H + (rows ? 6 : 40);
+    int top = qa_header_h(v) + (int)rows * qa_tile_h(v) + (rows ? 6 : 40);
     g->fav_top = top;
-    g->fav_body = top + QA_SECT_HDR_H;
+    g->fav_body = top + qa_sect_hdr_h(v);
     g->recent_top = g->fav_top +
                     qa_section_height(v, v->fav_list.count,
                                       v->fav_collapsed);
-    g->recent_body = g->recent_top + QA_SECT_HDR_H;
+    g->recent_body = g->recent_top + qa_sect_hdr_h(v);
     g->total = g->recent_top +
                qa_section_height(v, v->rec_list.count,
                                  v->recent_collapsed) +
@@ -374,7 +405,7 @@ static int view_cols(AtxFileView *v, int width) {
 }
 
 static int view_row_height(AtxFileView *v) {
-    if (view_is_quick_tiles(v)) return QA_TILE_H;
+    if (view_is_quick_tiles(v)) return qa_tile_h(v);
     if (v->mode == ATX_VIEW_GRID) return view_cell_h(v);
     int base = v->mode == ATX_VIEW_LIST ? LIST_ROW_H : ROW_H;
     if (v->density == ATX_DENSITY_COMPACT) return base - 3;
@@ -390,9 +421,9 @@ static void view_entry_rect(AtxFileView *v, size_t vis_idx, int width,
         size_t row = vis_idx / (size_t)cols;
         size_t col = vis_idx % (size_t)cols;
         *x = (int)col * tw;
-        *y = QA_HEADER_H + (int)row * QA_TILE_H;
+        *y = qa_header_h(v) + (int)row * qa_tile_h(v);
         *w = tw;
-        *h = QA_TILE_H;
+        *h = qa_tile_h(v);
     } else if (v->mode == ATX_VIEW_GRID) {
         int cols = view_cols(v, width);
         size_t row = vis_idx / (size_t)cols;
@@ -817,15 +848,17 @@ static void view_draw_hover_rect(AtxFileView *v, cairo_t *cr, int x, int y,
 
 static void view_draw_quick_header(AtxFileView *v, cairo_t *cr,
                                    const GdkRGBA *text) {
+    int hh = qa_header_h(v);
+    double cy = hh / 2.0;
     GdkRGBA hc = *text;
     hc.alpha = 0.80;
     set_source_rgba(cr, &hc);
     cairo_set_line_width(cr, 1.7);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    cairo_move_to(cr, 18, 20);
-    cairo_line_to(cr, 23, 25);
-    cairo_line_to(cr, 28, 20);
+    cairo_move_to(cr, 18, cy - 5);
+    cairo_line_to(cr, 23, cy);
+    cairo_line_to(cr, 28, cy - 5);
     cairo_stroke(cr);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
@@ -834,10 +867,12 @@ static void view_draw_quick_header(AtxFileView *v, cairo_t *cr,
         pango_layout_set_ellipsize(v->layout_title, PANGO_ELLIPSIZE_END);
         pango_layout_set_single_paragraph_mode(v->layout_title, TRUE);
         pango_layout_set_width(v->layout_title, -1);
+        PangoRectangle logical;
+        pango_layout_get_pixel_extents(v->layout_title, NULL, &logical);
         GdkRGBA tc = *text;
         tc.alpha = 0.92;
         set_source_rgba(cr, &tc);
-        cairo_move_to(cr, 40, 14);
+        cairo_move_to(cr, 40, cy - logical.height / 2.0);
         pango_cairo_show_layout(cr, v->layout_title);
     }
 }
@@ -1040,13 +1075,14 @@ static void view_update_header(AtxFileView *v) {
 static void view_draw_section_header(AtxFileView *v, cairo_t *cr,
                                      const char *title, int y,
                                      bool collapsed, const GdkRGBA *text) {
+    int hh = qa_sect_hdr_h(v);
     GdkRGBA hc = *text;
     hc.alpha = 0.80;
     set_source_rgba(cr, &hc);
     cairo_set_line_width(cr, 1.7);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    double cx = 25.0, cy = y + 17.0;
+    double cx = 25.0, cy = y + hh / 2.0;
     if (collapsed) {
         cairo_move_to(cr, cx - 2.5, cy - 5.0);
         cairo_line_to(cr, cx + 3.5, cy);
@@ -1064,10 +1100,12 @@ static void view_draw_section_header(AtxFileView *v, cairo_t *cr,
         pango_layout_set_ellipsize(v->layout_title, PANGO_ELLIPSIZE_END);
         pango_layout_set_single_paragraph_mode(v->layout_title, TRUE);
         pango_layout_set_width(v->layout_title, -1);
+        PangoRectangle logical;
+        pango_layout_get_pixel_extents(v->layout_title, NULL, &logical);
         GdkRGBA tc = *text;
         tc.alpha = 0.92;
         set_source_rgba(cr, &tc);
-        cairo_move_to(cr, 40, y + 9);
+        cairo_move_to(cr, 40, y + (hh - logical.height) / 2.0);
         pango_cairo_show_layout(cr, v->layout_title);
     }
 }
@@ -1088,12 +1126,13 @@ static void view_draw_extra_section(AtxFileView *v, cairo_t *cr,
         GdkRGBA dim = *text;
         dim.alpha = 0.55;
         char *h = safe_utf8(hint);
-        draw_text(v, cr, h, 40, body + 5, width - 64, &dim, false);
+        draw_text(v, cr, h, 40, body + 3, width - 64, &dim, false);
         g_free(h);
         return;
     }
-    bool show_date = width >= 460;
-    bool show_loc = width >= 680;
+    int row_h = qa_extra_row_h(v);
+    bool show_date = width >= 660;
+    bool show_loc = width >= 860;
     int name_w = show_date ? (int)(width * 0.48) - 58 : width - 64;
     if (name_w < 120) name_w = 120;
     int date_x = 58 + name_w + 12;
@@ -1101,43 +1140,42 @@ static void view_draw_extra_section(AtxFileView *v, cairo_t *cr,
     if (date_w < 100) date_w = 100;
     int loc_x = date_x + date_w + 8;
     int loc_w = width - loc_x - 16;
+    int isize = v->density == ATX_DENSITY_COMFORTABLE ? 20 : 18;
     for (size_t i = 0; i < list->count; i++) {
         const ViewExtraItem *it = &list->items[i];
-        int y = body + (int)i * QA_EXTRA_ROW_H;
+        int y = body + (int)i * row_h;
         bool sel = v->extra_sel_section == section &&
                    v->extra_sel_idx == (long)i;
         bool hov = v->extra_hover_section == section &&
                    v->extra_hover_idx == (long)i;
         if (!sel && hov) {
-            draw_hover_card(cr, 8, y + 2, width - 16, QA_EXTRA_ROW_H - 4,
+            draw_hover_card(cr, 8, y + 2, width - 16, row_h - 4,
                             sel_bg, 1.0);
         }
         if (sel) {
             set_source_rgba(cr, sel_bg);
-            rounded_rect(cr, 8, y + 2, width - 16, QA_EXTRA_ROW_H - 4, 7.0);
+            rounded_rect(cr, 8, y + 2, width - 16, row_h - 4, 7.0);
             cairo_fill(cr);
         }
         GdkRGBA fg = sel ? *sel_fg : *text;
         draw_icon(v, cr, it->is_dir ? ATX_KIND_DIR : ATX_KIND_FILE,
                   it->is_dir ? folder_icon_name(it->name) : NULL, 28,
-                  y + (QA_EXTRA_ROW_H - 18) / 2, 18);
+                  y + (row_h - isize) / 2, isize);
         char *nm = safe_utf8(it->name);
-        draw_text(v, cr, nm, 58, y + (QA_EXTRA_ROW_H - 16) / 2, name_w, &fg,
-                  false);
+        draw_text(v, cr, nm, 58, y + (row_h - 16) / 2, name_w, &fg, false);
         g_free(nm);
         if (show_date) {
             GdkRGBA dc = fg;
             dc.alpha = sel ? 0.88 : 0.68;
             draw_text_small(v, cr, it->date, date_x,
-                            y + (QA_EXTRA_ROW_H - 14) / 2, date_w, &dc,
-                            false);
+                            y + (row_h - 14) / 2, date_w, &dc, false);
         }
         if (show_loc && loc_w > 40) {
             GdkRGBA lc = fg;
             lc.alpha = sel ? 0.86 : 0.58;
             char *loc = safe_utf8(it->location);
             draw_text_small(v, cr, loc, loc_x,
-                            y + (QA_EXTRA_ROW_H - 14) / 2, loc_w, &lc, false);
+                            y + (row_h - 14) / 2, loc_w, &lc, false);
             g_free(loc);
         }
     }
@@ -1189,7 +1227,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                                      : "This folder is empty");
         GdkRGBA dim = text;
         dim.alpha = 0.55;
-        int ey = view_is_quick_tiles(v) ? QA_HEADER_H + 6 : 24;
+        int ey = view_is_quick_tiles(v) ? qa_header_h(v) + 6 : 24;
         draw_text(v, cr, msg, 24, ey, width - 48, &dim, false);
         if (view_is_quick_tiles(v))
             view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
@@ -1209,9 +1247,14 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
     if (view_is_quick_tiles(v)) {
         int cols = qa_cols(v, width);
         int tw = qa_tile_w(v, width);
-        long first_row = (long)floor((clip_y1 - QA_HEADER_H) / QA_TILE_H);
-        long last_row = (long)ceil((clip_y2 - QA_HEADER_H) / QA_TILE_H);
+        int th = qa_tile_h(v);
+        int icon = qa_icon(v);
+        int hh = qa_header_h(v);
+        long first_row = (long)floor((clip_y1 - hh) / th);
+        long last_row = (long)ceil((clip_y2 - hh) / th);
         if (first_row < 0) first_row = 0;
+        const int pad = 14;
+        const int pin_space = 26;
         for (long r = first_row; r <= last_row; r++) {
             for (int c = 0; c < cols; c++) {
                 size_t vi = (size_t)r * (size_t)cols + (size_t)c;
@@ -1219,43 +1262,47 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 AtxEntry *e = &v->listing.entries[v->visible[vi]];
                 atx_entry_ensure_kind(&v->listing, e);
                 int cx = c * tw;
-                int cy = QA_HEADER_H + (int)r * QA_TILE_H;
+                int cy = hh + (int)r * th;
                 bool sel = name_is_selected(v, e->name);
                 if (!sel && (long)vi == v->hover_idx && v->hover_a > 0.0) {
-                    view_draw_hover_rect(v, cr, cx, cy, tw, QA_TILE_H, &sel_bg,
+                    view_draw_hover_rect(v, cr, cx, cy, tw, th, &sel_bg,
                                          hover_ease(v->hover_a));
                 }
                 if (sel) {
                     set_source_rgba(cr, &sel_bg);
-                    rounded_rect(cr, cx + 4, cy + 3, tw - 8, QA_TILE_H - 6,
-                                 8.0);
+                    rounded_rect(cr, cx + 4, cy + 3, tw - 8, th - 6, 8.0);
                     cairo_fill(cr);
                 }
                 GdkRGBA fg = sel ? sel_fg : text;
-                draw_icon(v, cr, e->kind, entry_icon_name(e), cx + 18,
-                          cy + (QA_TILE_H - QA_ICON) / 2, QA_ICON);
-                char *nm = safe_utf8(e->name);
-                draw_text(v, cr, nm, cx + 98, cy + 12, tw - 116, &fg, false);
-                g_free(nm);
+                int ix = cx + pad;
+                draw_icon(v, cr, e->kind, entry_icon_name(e), ix,
+                          cy + (th - icon) / 2, icon);
+                int tx = ix + icon + 12;
+                int text_w = tw - (tx - cx) - pad - pin_space;
+                if (text_w < 40) text_w = 40;
                 const char *desc = view_desc_for(v, e->name);
                 bool has_desc = desc && desc[0];
+                int block_h = has_desc ? 32 : 18;
+                int ty = cy + (th - block_h) / 2;
+                char *nm = safe_utf8(e->name);
+                draw_text(v, cr, nm, tx, ty, text_w, &fg, false);
+                g_free(nm);
                 if (has_desc) {
                     GdkRGBA dc = sel ? sel_fg : text;
                     dc.alpha = sel ? 0.86 : 0.60;
                     char *dtext = safe_utf8(desc);
-                    draw_text_small(v, cr, dtext, cx + 98, cy + 33, tw - 116,
-                                    &dc, false);
+                    draw_text_small(v, cr, dtext, tx, ty + 18, text_w, &dc,
+                                    false);
                     g_free(dtext);
                 }
-                /* Pin button: filled accent when this tile is hovered so it
-                 * reads as clickable; click unpins from Quick access. */
+                /* Pin button on the right edge. Filled accent on hover;
+                 * clicking unpins the folder from Quick access. */
                 GdkRGBA pc;
                 if (sel) pc = sel_fg;
                 else if ((long)vi == v->hover_idx) pc = sel_bg;
                 else pc = text;
                 pc.alpha = sel ? 0.85 : ((long)vi == v->hover_idx ? 0.90 : 0.55);
-                int pin_y = cy + (has_desc ? 56 : 34);
-                draw_pin(cr, cx + 98, pin_y, 13.0, &pc);
+                draw_pin(cr, cx + tw - pad - 14, cy + (th - 14) / 2, 14.0, &pc);
             }
         }
         view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
@@ -1389,10 +1436,11 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
 static long view_hit_test(AtxFileView *v, double x, double y, int width) {
     if (v->nvis == 0 || y < 0) return -1;
     if (view_is_quick_tiles(v)) {
-        if (y < QA_HEADER_H) return -1;
+        int hh = qa_header_h(v);
+        if (y < hh) return -1;
         int cols = qa_cols(v, width);
         int tw = qa_tile_w(v, width);
-        int row = (int)floor((y - QA_HEADER_H) / QA_TILE_H);
+        int row = (int)floor((y - hh) / qa_tile_h(v));
         int col = (int)floor(x / tw);
         if (col < 0 || col >= cols || tw <= 0) return -1;
         size_t idx = (size_t)row * (size_t)cols + (size_t)col;
@@ -1474,7 +1522,7 @@ static QuickExtra view_quick_extra_hit(AtxFileView *v, double x, double y,
         }
         if (!v->fav_collapsed) {
             double ry = y - g.fav_body;
-            int row = (int)floor(ry / QA_EXTRA_ROW_H);
+            int row = (int)floor(ry / qa_extra_row_h(v));
             if (row >= 0 && (size_t)row < v->fav_list.count) {
                 QuickExtra h = {QX_FAV, (size_t)row};
                 return h;
@@ -1487,7 +1535,7 @@ static QuickExtra view_quick_extra_hit(AtxFileView *v, double x, double y,
         }
         if (!v->recent_collapsed) {
             double ry = y - g.recent_body;
-            int row = (int)floor(ry / QA_EXTRA_ROW_H);
+            int row = (int)floor(ry / qa_extra_row_h(v));
             if (row >= 0 && (size_t)row < v->rec_list.count) {
                 QuickExtra h = {QX_RECENT, (size_t)row};
                 return h;
@@ -1565,14 +1613,12 @@ static bool view_pin_hit(AtxFileView *v, size_t vis_idx, double x, double y,
     int tw = qa_tile_w(v, width);
     int row = (int)(vis_idx / (size_t)cols);
     int col = (int)(vis_idx % (size_t)cols);
+    int th = qa_tile_h(v);
     int cx = col * tw;
-    int cy = QA_HEADER_H + row * QA_TILE_H;
-    const AtxEntry *e = &v->listing.entries[v->visible[vis_idx]];
-    const char *desc = view_desc_for(v, e->name);
-    bool has_desc = desc && desc[0];
-    int pin_y = cy + (has_desc ? 56 : 34);
-    return x >= cx + 86 && x <= cx + 128 && y >= pin_y - 6 &&
-           y <= pin_y + 26;
+    int cy = qa_header_h(v) + row * th;
+    int px = cx + tw - 14 - 14;
+    int py = cy + (th - 14) / 2;
+    return x >= px - 8 && x <= px + 22 && y >= py - 8 && y <= py + 22;
 }
 
 static gboolean view_button_press(GtkWidget *widget, GdkEventButton *ev,
@@ -1989,13 +2035,16 @@ void atx_file_view_begin_rename(AtxFileView *v, const char *path) {
                     v->last_width > 0 ? v->last_width : view_cell_w(v) * 4, &x,
                     &y, &w, &h);
     if (view_is_quick_tiles(v)) {
-        int ew = w - 102;
+        int icon = qa_icon(v);
+        int tx_rel = 14 + icon + 12;
+        int ew = w - tx_rel - 42;
         if (ew < 80) ew = 80;
         if (ew > v->last_width - 16 && v->last_width > 80)
             ew = v->last_width - 16;
         gtk_widget_set_size_request(v->rename_entry, ew, -1);
-        gtk_widget_set_margin_start(v->rename_entry, x + 86);
-        gtk_widget_set_margin_top(v->rename_entry, y + 6);
+        gtk_widget_set_margin_start(v->rename_entry, x + tx_rel);
+        gtk_widget_set_margin_top(v->rename_entry,
+                                  y + (h - 30) / 2);
     } else {
         int ew = v->mode == ATX_VIEW_GRID ? view_cell_w(v) - 24 : 260;
         if (v->mode == ATX_VIEW_DETAILS || v->mode == ATX_VIEW_LIST) ew = 280;

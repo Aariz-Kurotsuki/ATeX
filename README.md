@@ -47,12 +47,14 @@ Cut/Copy/Paste, Rename, Delete, Sort, View, Filter, a Hidden toggle (also in
 Filter as "Show hidden files"), an overflow menu and a Details button; and a
 grouped sidebar (Main Menu with XDG folders and bookmarks, then This PC with
 Home for the complete home folder, root, mounts, Trash, and External storage /
-Other devices / Network slots listing removable and gvfs mounts when present)
-with active-row sync. Sidebar entries (including This PC's Home) can be
+Other devices / Network slots listing removable and gvfs mounts when present;
+unmounted partitions with a local filesystem are listed from udev metadata and
+mounted on click or from their context menu via udisksctl/pkexec without
+polling) with active-row sync. Sidebar entries (including This PC's Home) can be
 dragged to reorder them, dropped between rows or onto a category
 header/section to move them to that category, and folders can be dragged
 straight from the file list into the sidebar. Right-clicking a sidebar entry
-offers Open, Copy Path, Pin/Unpin from Quick access, Add/Remove Favorites,
+offers Open, Open as Administrator, Copy Path, Pin/Unpin from Quick access, Add/Remove Favorites,
 description add/edit/remove, and Remove from Sidebar; hidden entries persist
 and More >
 Reset Sidebar restores the defaults. The arrangement persists in
@@ -67,7 +69,9 @@ adds Open With, an Extract submenu for ZIP/TAR/TAR.GZ archives (Extract Here,
 Extract to "name/", Extract to…), Copy Path and Properties. Toolbar menu
 buttons such as New and Extract expand on hover after a short delay, with no
 idle timers; selecting an archive enables the Extract button with the same
-choices. New file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
+choices. "Open as Administrator" (sidebar/context/overflow menus) launches a new ATEX
+window for that directory through pkexec with explicit argument vectors. New
+file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
 and Properties shows name, location, type, size, modified time, permissions
 and full path. Extraction runs in process on zlib with validated entry paths
 (no absolute paths, `..`, or symlink escapes), replaces files only after an
