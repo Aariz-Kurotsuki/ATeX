@@ -6,6 +6,21 @@ headless C99 core with an optional GTK3 + Cairo desktop UI.
 The core is intentionally independent of any desktop toolkit: `make` builds a
 small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Desktop UI](docs/UI.md) | Layout, navigation, sidebar, Quick access, views, preview, menus, settings/themes, header glass, extraction, file conflicts, limits and troubleshooting. |
+| [Keybindings](docs/KEYBINDINGS.md) | All shortcuts and mouse actions for the window, file view, preview, terminal and picker. |
+| [Configuration](docs/CONFIGURATION.md) | `atex.conf` format, every key/default/range, theme presets, data files and environment variables. |
+| [Embedded terminal](docs/TERMINAL.md) | Terminal panel, shell startup, scrolling, copy/paste, restart/exit, libvterm-less builds. |
+| [Search](docs/SEARCH.md) | Instant filter, recursive search, atfind integration, match syntax, bounds, CLI and JSON. |
+| [File picker and portal](docs/PICKER.md) | ATEX chooser, XDG portal backend, install and troubleshooting. |
+| [Diagnostics](docs/DIAGNOSTICS.md) | `--debug` logging, constellation status, `--caps`, common messages. |
+| [Status / JSON contract](docs/CONTRACT.md) · [Benchmarks](docs/BENCHMARKS.md) | ATLAS contract v1 and measurement details. |
+
+Full index: [docs/README.md](docs/README.md).
+
 ## Build and test
 
 ```sh
@@ -34,8 +49,9 @@ file-chooser backend (`atex.portal` and its D-Bus service). Point
 ## Desktop UI (optional)
 
 `make ui` builds `atex-ui` when GTK3 and zlib development files are
-available. The default `make` target does not build it and links no GTK
-libraries; zlib is used for in-process archive extraction.
+available; libvterm adds the embedded terminal panel when present. The default
+`make` target does not build it and links no GTK libraries. The UI is a File
+Explorer-style shell backed only by the headless core.
 
 ```sh
 ./atex-ui [PATH]
@@ -43,147 +59,75 @@ libraries; zlib is used for in-process archive extraction.
 ./atex-ui --portal        # serve the XDG portal file chooser backend
 ```
 
-`--debug` is meant for launching `atex-ui` from a terminal; diagnostics are
-written to stderr with elapsed timestamps and nothing is logged when the flag
-is absent.
+`--debug` is meant for launching `atex-ui` from a terminal; diagnostics go to
+stderr with elapsed timestamps and nothing is logged when the flag is absent.
 
-The UI is a File Explorer-style shell backed only by the headless core:
-custom virtualised Cairo file view (Details, List, Grid) under a tab bar
-(window tab + New window), navigation row (Back/Forward/Up/Refresh), rounded
-breadcrumb address bar (click any blank part of the bar, or `Ctrl+L`, to edit
-the path with directory suggestions under the entry; Tab completes, Up/Down
-selects, Enter opens) and search box (`Ctrl+F`); a command bar with New,
-Cut/Copy/Paste, Rename, Delete, Sort, View, Filter, a Hidden toggle (also in
-Filter as "Show hidden files"), an embedded Terminal toggle, an overflow menu
-and a Details button; and a
-grouped sidebar (Main Menu with XDG folders and bookmarks, then This PC with
-Home for the complete home folder, root, mounts, Trash, and External storage /
-Other devices / Network slots listing removable and gvfs mounts when present;
-unmounted partitions with a local filesystem are listed from udev metadata and
-mounted on click or from their context menu via udisksctl/pkexec without
-polling) with active-row sync. Sidebar entries (including This PC's Home) can be
-dragged to reorder them, dropped between rows or onto a category
-header/section to move them to that category, and folders can be dragged
-straight from the file list into the sidebar. Right-clicking a sidebar entry
-offers Open, Open as Administrator, Copy Path, Pin/Unpin from Quick access, Add/Remove Favorites,
-description add/edit/remove, and Remove from Sidebar; hidden entries persist
-and More >
-Reset Sidebar restores the defaults. The arrangement persists in
-`$XDG_DATA_HOME/atex/sidebar.tsv`. Also inline rename (`F2`), New folder
-(`Ctrl+Shift+N`), Cut/Copy/Paste (`Ctrl+X/C/V`) with an asynchronous
-preflight preview in the conflict dialog (conflict count, item/file/folder
-totals, total size, free space and destination before choosing Skip, Keep
-both, Replace or Merge),
-Delete-to-Trash (`Delete`) and permanent delete (`Shift+Delete`), type-ahead
-selection, multi-select, context menus, inline error dialogs, and a status
-bar with item/selection totals. Right-clicking empty space offers View,
-Sort by, New (Folder/File), Paste, Select All, Copy Folder Path, Open in
-Terminal, Show Hidden Files, Refresh and Properties; right-clicking an item
-adds Open With, an Extract submenu for ZIP/TAR/TAR.GZ archives (Extract Here,
-Extract to "name/", Extract to…), Copy Path and Properties. Toolbar menu
-buttons such as New and Extract expand on hover after a short delay, with no
-idle timers; selecting an archive enables the Extract button with the same
-choices. "Open as Administrator" (sidebar/context/overflow menus) launches a new ATEX
-window for that directory through pkexec with explicit argument vectors. New
-file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
-and Properties shows name, location, file type, human-readable size with
-exact bytes, size on disk, modified time, permissions and full path (plus the
-item count for folders). "Extract to…" opens ATEX's own file/folder chooser
-(quick-access places sidebar, editable path bar, async-scanned file list with
-the same columns and icons, and Cancel/Select actions). The same chooser also
-backs `atex-ui --portal` for XDG portal Open File / Save File requests
-(single or multiple files, folders and Save with a name field). The picker
-uses the same ATEX theme colors and reloads `atex.conf` per request. Extraction runs in process on zlib with validated entry paths
-(no absolute paths, `..`, or symlink escapes), replaces files only after an
-overwrite confirmation, and rejects unsupported or malformed archives with a
-clear error. Details and List share Explorer-style columns (Name, Date
-modified, Type and Size) with distinct file-type and folder icons, and show
-sizes adaptively in B, KB, MB, GB, TB and PB as the value crosses each 1024
-threshold. Pressing Enter on an image slides in a right-side preview sidebar
-with the image fitted to the panel; hovering reveals a Fullscreen button (also
-available by double-clicking the image), and below a separator it lists image
-metadata such as type, format, dimensions, colour mode, exact size, modified
-and accessed times and location. Esc closes the preview, and an in-app
-fullscreen window exits on Esc, F11 or its Exit button. Grid is the default
-view: large icons with an optional short description under each name. More > Settings opens a tabbed dialog with live preview and saves on
-close: the Theme tab has System plus Light, Dark, Midnight, Nord, Forest and
-Rose presets, a Custom mode, sixteen color pickers covering window, content,
-sidebar, header/toolbar, text, accent/selection, selection text, borders,
-hover/highlight, selected item, secondary text, menus/popups, tab/title tab,
-status bar, scrollbar and field/button surfaces (also applied to dialogs),
-and a Reset to system theme button; the Layout tab
-adjusts grid icon size (48-128 px, default 88), row density
-(Compact/Normal/Comfortable), sidebar width (160-400 px, default 214),
-startup view (Details/List/Grid), show-hidden and the embedded terminal
-panel, with Reset layout defaults;
-the Folder icons tab lists the dedicated folder-icon names. The Theme tab also
-has Header glass controls: Header transparency (0-80%) and Blur behind header
-bars. They affect only the title/tab bar, address/name bar and command bar;
-individual tabs and the rest of the window stay solid. On a compositing window
-manager the bars become translucent and, when the compositor supports the
-`_KDE_NET_WM_BLUR_BEHIND_REGION` hint, the background behind those bars is
-blurred. Without a compositor the bars gracefully stay opaque. Everything
-persists in `$XDG_CONFIG_HOME/atex/atex.conf` (`theme`, all `color_*` keys
-including `color_hover`, `color_selection`, `color_text_dim`, `color_menu`,
-`color_tab`, `color_status`, `color_scrollbar`, `color_field`,
-`header_transparency`, `header_blur`, `density`, `sidebar_width`,
-`icon_size`, `view`, `show_hidden`, `terminal`). The embedded terminal panel
-is off by default (`terminal=false`); toggle it from the command bar, More
-menu, Settings > Layout or `Ctrl+Shift+T`, and close or restart the shell from
-its header. It starts lazily in the current folder, uses a solid themed
-surface (never glass), and its shell is terminated when the panel is hidden
-or the window closes. "Open in Terminal" opens this panel when libvterm is
-available and otherwise falls back to an external terminal emulator.
-The Home/Main Menu Quick
-access view always stays on Grid and ignores layout changes. Home shows a reference-style Quick access section with only pinned
-folders (the six main folders by default: Desktop, Downloads, Documents,
-Pictures, Music, Videos) as horizontal tiles with a pin button and the
-description as the subtitle line when set. Clicking the pin unpins the
-folder; right-click a main folder or a sidebar entry for Pin/Unpin from
-Quick access. Under the tiles, Favorites lists files/folders marked with
-Add to Favorites from any item's context menu, and Recent lists files opened
-in ATEX with name, modified time and location; both sections collapse via
-their header chevrons, open on double-click, and have a context menu to
-remove entries or clear Recent. Favorites and Recent live in
-`$XDG_DATA_HOME/atex/favorites.tsv` and `$XDG_DATA_HOME/atex/recent.tsv`.
-Pins live in `$XDG_DATA_HOME/atex/pins.tsv`. Typing in search filters the
-current folder immediately (atfind-compatible smart-case name matching);
-pressing Enter runs a bounded, cancellable recursive search from the current
-folder, streaming up to 500 results into the view using atfind when an index
-is present and the direct scan otherwise. Search runs on a worker thread, shows
-the query count and backend in the status bar, and Esc (or clearing the field)
-returns to the folder. The status bar also shows the constellation indicator
-(`atfind: index` or `atfind: scan`) alongside the published ATEX status file.
-Add, edit or remove a description from any item's
-context menu, up to 160 characters. Descriptions live in
-`$XDG_DATA_HOME/atex/descriptions.tsv` and follow renames, moves and deletes
-made in the UI.
-Folder scans run on a short-lived worker thread, so the window stays
-responsive and shows an animated loading state/status spinner instead of
-freezing on slow or large directories. Listings are installed as soon as names
-and `d_type` are read; size, modified time and any missing kind metadata are
-then filled on a background worker (parallel `fstatat` slices for big folders)
-and applied only if the view is still showing that scan; stale results from
-earlier navigation or refresh are discarded by a generation token. Drawing
-never opens directories or calls `stat`, selection totals come from cached
-listing metadata, status cache writes are deferred and coalesced, and image
-preview/fullscreen decoding happens asynchronously with a fade-in. Lightweight
-transitions (hover highlight fade, view content fade, loading spinner, CSS
-button/sidebar transitions and preview slide-in) stop their timers as soon as
-they finish. Directory changes use the existing inotify watch on demand; if
-watching is unavailable the UI says so and falls back to manual or focus
-refresh without polling. Thumbnails stay off by default
-(`thumbnails=false` in config). File-view icons use the
-colorful Adwaita icon theme (so folders stay blue regardless of the active
-desktop theme) with built-in Cairo fallback glyphs. Folders named Desktop,
-Documents, Downloads, Music, Pictures, Videos, Projects, Public, Templates,
-Home, Trash or Bookmarks (plus common aliases such as Document, Download,
-Picture, Photos, Video, Movies, Project and Template, case-insensitive) show
-their dedicated Adwaita icon in Grid, List, Details, Quick access tiles,
-Favorites, Recent and the sidebar, while other folders keep the standard
-folder icon; the sidebar and window title use the matching symbolic icon when
-available. Closing the window stops the watch and leaves no daemon or
-background service running.
+### At a glance
+
+- **Layout** — tab/title bar (window tab, New window), navigation row
+  (Back/Forward/Up/Refresh, breadcrumb address bar with `Ctrl+L` path editing
+  and suggestions, search box), command bar (New, Cut/Copy/Paste, Rename,
+  Delete, Extract, Sort, View, Filter, Hidden toggle, Terminal toggle, More,
+  Details), grouped sidebar, Cairo file view, optional preview panel and
+  embedded terminal, and a status bar. See [docs/UI.md](docs/UI.md).
+- **Sidebar** — Main Menu (Home + XDG folders/bookmarks), This PC (full Home,
+  root, mounts, Trash), External storage, Other devices and Network slots.
+  Unmounted local partitions mount on click via udisksctl/pkexec without
+  polling. Entries can be reordered by drag, moved between categories, and
+  folders can be dragged in from the file list. Hidden entries persist in
+  `$XDG_DATA_HOME/atex/sidebar.tsv`; More > Reset Sidebar restores defaults.
+- **Quick access (Home)** — fixed Grid view with pinned folder tiles (Desktop,
+  Downloads, Documents, Pictures, Music, Videos by default) showing optional
+  descriptions, plus collapsible Favorites and Recent sections. Pins, favorites,
+  recent files and descriptions live in `$XDG_DATA_HOME/atex/` (`pins.tsv`,
+  `favorites.tsv`, `recent.tsv`, `descriptions.tsv`).
+- **File view** — virtualised Cairo Details, List and Grid modes; adaptive
+  B–PB sizes, natural numeric-aware sorting (directories first), dedicated
+  Adwaita folder icons by name (plus aliases, case-insensitive) with Cairo
+  fallbacks, inline `F2` rename, type-ahead, multi-select, drag-and-drop and
+  context menus. The full key list is in [docs/KEYBINDINGS.md](docs/KEYBINDINGS.md).
+- **File operations** — Cut/Copy/Paste with an async preflight in the conflict
+  dialog (Skip, Keep both, Replace, Merge), Delete-to-Trash and permanent
+  delete, New folder/file, Open With, Properties, and Open as Administrator
+  through pkexec with argument vectors (never shell strings).
+- **Archive extraction** — in process on zlib for ZIP, tar and tar.gz with
+  content detection, path validation (no absolute paths, `..` or symlink
+  escapes) and overwrite confirmation. The Extract menu offers Extract Here,
+  `Extract to "<stem>/"` and Extract to… (ATEX chooser).
+- **Preview** — `Enter` on an image slides in a 360 px sidebar with async
+  decode, fade-in, fullscreen view and metadata (type, format, dimensions,
+  colour mode, exact size, timestamps, location). `Esc` closes it.
+- **Search** — typing filters the current folder instantly; `Enter` runs a
+  bounded (500 results, depth 32) cancellable recursive search using atfind
+  when an index exists and direct scanning otherwise. See
+  [docs/SEARCH.md](docs/SEARCH.md) and the status-bar constellation indicator
+  (`atfind: index` or `atfind: scan`).
+- **Settings & themes** — More > Settings is a tabbed dialog with live preview
+  that saves on close: System plus Light, Dark, Midnight, Nord, Forest and Rose
+  presets, Custom mode with 16 colour pickers also applied to dialogs, header
+  glass controls (Header transparency 0–80% and compositor blur affecting only
+  the title/tab, address and command bars, opaque fallback), layout controls
+  (icon size 48–128 px, density, sidebar width 160–400 px, default view, hidden
+  files, terminal) and Reset buttons. Everything persists in
+  `$XDG_CONFIG_HOME/atex/atex.conf`; see
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+- **Embedded terminal** — off by default (`terminal=false`); toggled from the
+  command bar, More, Settings > Layout or `Ctrl+Shift+T`. Spawns the shell
+  lazily in the current folder, uses a solid themed surface, and terminates
+  the shell on hide or window close. Without libvterm the controls are
+  disabled and Open in Terminal falls back to external emulators. See
+  [docs/TERMINAL.md](docs/TERMINAL.md).
+- **File picker & portal** — the same chooser backs `Extract to…` and
+  `atex-ui --portal` (Open File, Save File, folders, multiple selection) using
+  the ATEX theme and reloading `atex.conf` per request. See
+  [docs/PICKER.md](docs/PICKER.md).
+- **Responsiveness** — folder scans run on short-lived workers and install
+  names first, then fill metadata on a background worker; stale results are
+  discarded by generation token; previews decode asynchronously; animations
+  stop their timers when finished. Directory changes use an on-demand inotify
+  watch with manual/focus fallback and no polling. Thumbnails stay off by
+  default (`thumbnails=false`, reserved in this release). Closing the window
+  stops the watch and leaves no daemon or background service running.
 
 ## Current foundation
 
@@ -212,7 +156,7 @@ resolution, optional config loading, atomic file writes, runtime capability
 probes, JSON-safe string escaping, and a read-only filesystem layer. Public
 module headers under `src/core`, `src/fs`, `src/model`, `src/ops`, `src/watch`,
 `src/query`, and `src/status` compile standalone (`make headers`) and form the
-stable core boundary the GTK3 UI will build on:
+stable core boundary the GTK3 UI builds on:
 
 - Directory scan reads names and `d_type` only (no stats on the first pass).
   Metadata is loaded lazily; sorting by size/modified loads stats, and a
@@ -350,7 +294,6 @@ they never make startup fail.
 CLI exit codes: `0` success, `1` runtime/filesystem error, `2` usage error.
 Errors include the failing path and reason, never a crash.
 
-core freeze/hardening and the GTK3 UI follow in later milestones.
 
 ## Rules
 
