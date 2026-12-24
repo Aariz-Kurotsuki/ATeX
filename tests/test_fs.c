@@ -299,6 +299,59 @@ static void test_symlinks_and_readlink(const char *tmp) {
     atx_entry_clear(&e);
 }
 
+/* Exercise the parallel metadata path (>= 256 entries) and ensure one
+ * vanished entry is counted as a failure without affecting the others. */
+static void test_parallel_stats(const char *tmp) {
+    char dir[512], p[700];
+    snprintf(dir, sizeof dir, "%s/parstats", tmp);
+    AtxError err;
+    atx_error_clear(&err);
+    CHECK(atx_mkdir_p(dir, &err) == 0);
+    enum { N = 300 };
+    for (int i = 0; i < N; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "f%03d", i);
+        char data[16];
+        int n = snprintf(data, sizeof data, "%d", i % 9);
+        (void)n;
+        touch_file(dir, name, data, 0644);
+    }
+    char gone[700];
+    snprintf(gone, sizeof gone, "%s/f123", dir);
+
+    AtxListOptions opts;
+    atx_list_options_init(&opts);
+    AtxDirListing l;
+    CHECK(atx_dir_scan(dir, &opts, &l, &err) == 0);
+    CHECK(l.count == N);
+    CHECK(unlink(gone) == 0);
+    CHECK(atx_dir_listing_load_stats(&l) == 0);
+    int ok = 0, failed = 0, badsize = 0;
+    for (size_t i = 0; i < l.count; i++) {
+        AtxEntry *e = &l.entries[i];
+        if (strcmp(e->name, "f123") == 0) {
+            CHECK(e->stat_loaded && !e->stat_ok);
+            failed++;
+            continue;
+        }
+        if (!e->stat_loaded || !e->stat_ok) {
+            failed++;
+            continue;
+        }
+        ok++;
+        int idx = atoi(e->name + 1);
+        char want[16];
+        int n = snprintf(want, sizeof want, "%d", idx % 9);
+        if (e->size != (uint64_t)n) badsize++;
+    }
+    CHECK(ok == N - 1);
+    CHECK(failed == 1);
+    CHECK(badsize == 0);
+    CHECK(l.stat_failures == 1);
+    atx_dir_listing_free(&l);
+    (void)p;
+}
+
 int main(int argc, char **argv) {
     const char *base = argc > 1 ? argv[1] : NULL;
     char tmpl[] = "/tmp/atex-fs-test-XXXXXX";
@@ -317,6 +370,7 @@ int main(int argc, char **argv) {
     test_natural_sort(tmp);
     test_unknown_kind_fallback(tmp);
     test_symlinks_and_readlink(tmp);
+    test_parallel_stats(tmp);
 
     if (!base) rm_tree(tmp);
     else free(tmp);

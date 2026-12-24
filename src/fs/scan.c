@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,17 +139,84 @@ int atx_entry_ensure_kind(const AtxDirListing *listing, AtxEntry *entry) {
     return entry->kind;
 }
 
+/* Parallel metadata loading for big directories. Each worker touches only its
+ * own slice of the entry array; the shared directory fd is read-only. This is
+ * a short-lived, in-process helper: threads exist only during this call and
+ * any creation failure transparently falls back to doing the slice inline. */
+#define STAT_THREADS_MAX 4
+#define STAT_THREAD_MIN_ENTRIES 256
+
+typedef struct {
+    AtxDirListing *listing;
+    int dfd;
+    size_t start;
+    size_t end;
+    size_t failures;
+} StatJob;
+
+static void stat_slice(StatJob *job) {
+    job->failures = 0;
+    for (size_t i = job->start; i < job->end; i++) {
+        AtxEntry *e = &job->listing->entries[i];
+        if (e->stat_loaded) {
+            if (!e->stat_ok) job->failures++;
+            continue;
+        }
+        if (stat_at(e, job->dfd, job->listing->path) != 0) job->failures++;
+    }
+}
+
+static void *stat_worker(void *arg) {
+    stat_slice((StatJob *)arg);
+    return NULL;
+}
+
 int atx_dir_listing_load_stats(AtxDirListing *listing) {
     if (!listing) return -1;
     int dfd = open_dir_fd(listing->path);
-    for (size_t i = 0; i < listing->count; i++) {
-        AtxEntry *e = &listing->entries[i];
-        if (e->stat_loaded) {
-            if (!e->stat_ok) listing->stat_failures++;
-            continue;
-        }
-        if (stat_at(e, dfd, listing->path) != 0) listing->stat_failures++;
+    size_t nthreads = 1;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (dfd >= 0 && listing->count >= STAT_THREAD_MIN_ENTRIES && online > 1) {
+        nthreads = (size_t)(online > STAT_THREADS_MAX ? STAT_THREADS_MAX
+                                                       : online);
     }
+    if (nthreads == 1) {
+        for (size_t i = 0; i < listing->count; i++) {
+            AtxEntry *e = &listing->entries[i];
+            if (e->stat_loaded) {
+                if (!e->stat_ok) listing->stat_failures++;
+                continue;
+            }
+            if (stat_at(e, dfd, listing->path) != 0) listing->stat_failures++;
+        }
+        if (dfd >= 0) close(dfd);
+        return 0;
+    }
+    StatJob jobs[STAT_THREADS_MAX];
+    pthread_t threads[STAT_THREADS_MAX];
+    bool started[STAT_THREADS_MAX];
+    for (size_t i = 0; i < nthreads; i++) {
+        jobs[i].listing = listing;
+        jobs[i].dfd = dfd;
+        jobs[i].start = listing->count * i / nthreads;
+        jobs[i].end = listing->count * (i + 1) / nthreads;
+        jobs[i].failures = 0;
+        started[i] = false;
+    }
+    for (size_t i = 1; i < nthreads; i++) {
+        if (pthread_create(&threads[i], NULL, stat_worker, &jobs[i]) == 0)
+            started[i] = true;
+    }
+    stat_slice(&jobs[0]);
+    for (size_t i = 1; i < nthreads; i++) {
+        if (started[i]) {
+            pthread_join(threads[i], NULL);
+        } else {
+            stat_slice(&jobs[i]);
+        }
+    }
+    for (size_t i = 0; i < nthreads; i++)
+        listing->stat_failures += jobs[i].failures;
     if (dfd >= 0) close(dfd);
     return 0;
 }

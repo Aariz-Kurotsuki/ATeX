@@ -13,6 +13,9 @@ VERSION := 0.1.0
 WARN := -Wall -Wextra -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes \
         -Wpointer-arith -Wcast-qual -Wwrite-strings -Wundef
 BASEFLAGS := -std=c99 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -g
+# POSIX threads are used only for short-lived parallel metadata reads on big
+# directories; the build still has a sequential fallback at runtime.
+THREADFLAGS ?= -pthread
 # Primary setup may use native tuning; portable build: `make PORTABLE=1`.
 ifndef PORTABLE
   ifeq ($(shell uname -m 2>/dev/null),x86_64)
@@ -20,7 +23,7 @@ ifndef PORTABLE
   endif
 endif
 CFLAGS ?=
-ALL_CFLAGS := $(BASEFLAGS) $(if $(NATIVE),$(NATIVE)) $(WARN) $(CFLAGS) -DATX_VERSION=\"$(VERSION)\" -Isrc
+ALL_CFLAGS := $(BASEFLAGS) $(if $(NATIVE),$(NATIVE)) $(WARN) $(THREADFLAGS) $(CFLAGS) -DATX_VERSION=\"$(VERSION)\" -Isrc
 LDFLAGS ?=
 LDLIBS ?=
 

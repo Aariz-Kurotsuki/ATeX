@@ -73,12 +73,7 @@ static char mode_type_char(mode_t m) {
     return '?';
 }
 
-static char *format_mode(mode_t m, AtxError *err) {
-    char *s = malloc(11);
-    if (!s) {
-        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
-        return NULL;
-    }
+static void format_mode_buf(mode_t m, char s[11]) {
     s[0] = mode_type_char(m);
     s[1] = (m & S_IRUSR) ? 'r' : '-';
     s[2] = (m & S_IWUSR) ? 'w' : '-';
@@ -95,6 +90,17 @@ static char *format_mode(mode_t m, AtxError *err) {
     if (m & S_ISVTX) s[9] = (m & S_IXOTH) ? 't' : 'T';
 #endif
     s[10] = '\0';
+}
+
+static char *format_mode(mode_t m, AtxError *err) {
+    char buf[11];
+    format_mode_buf(m, buf);
+    char *s = malloc(11);
+    if (!s) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    memcpy(s, buf, 11);
     return s;
 }
 
@@ -234,20 +240,26 @@ static int cmd_ls(int argc, char **argv) {
         return 0;
     }
 
+    int64_t cached_sec = 0;
+    char cached_when[32];
+    bool have_cached_when = false;
+    cached_when[0] = '\0';
     for (size_t i = 0; i < listing.count; i++) {
         AtxEntry *e = &listing.entries[i];
         if (long_fmt) {
             if (e->stat_ok) {
-                AtxError merr;
-                atx_error_clear(&merr);
-                char *mode = format_mode(e->mode, &merr);
-                char when[32];
-                format_time(e->mtime_sec, when, sizeof when);
+                char mode[11];
+                format_mode_buf(e->mode, mode);
+                if (!have_cached_when || e->mtime_sec != cached_sec) {
+                    format_time(e->mtime_sec, cached_when,
+                                sizeof cached_when);
+                    cached_sec = e->mtime_sec;
+                    have_cached_when = true;
+                }
                 printf("%s %" PRIu32 " %" PRIu32 " %" PRIu32 " %10" PRIu64
                        " %s %s",
-                       mode ? mode : "??????????",
-                       e->nlink, e->uid, e->gid, e->size, when, e->name);
-                free(mode);
+                       mode, e->nlink, e->uid, e->gid, e->size, cached_when,
+                       e->name);
             } else {
                 printf("?????????? ? ? ? ? ? %s", e->name);
             }

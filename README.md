@@ -54,6 +54,8 @@ probes, JSON-safe string escaping, and a read-only filesystem layer:
 | `-march=native` | Default build on x86_64 only | `make PORTABLE=1` disables it |
 | `d_type` from `readdir` | Directory scan kind detection | Lazy `fstatat` when `DT_UNKNOWN` |
 | `fstatat` on an open directory fd | Batch metadata loading | Per-entry path `lstat` if the fd cannot be opened |
+| Parallel metadata slices (pthreads, up to 4) | Big-directory `ls -l`/size/mtime loads (>=256 entries, multi-core) | Sequential loop on small dirs, single-core, or thread-creation failure; threads live only for the call |
+| `openat`/`fstatat`/`unlinkat` dirfd paths | Fresh-tree copy, recursive delete, preflight | Full-path `lstat`/`unlink` fallback on `DT_UNKNOWN` or races |
 | `FICLONE` reflink | Copy engine tries it first (btrfs/XFS) | `copy_file_range`, then buffered `pread`/`pwrite` |
 | `copy_file_range` | Kernel-side copy, 1 MiB chunks | Buffered `pread`/`pwrite` loop on `ENOSYS`/`EXDEV`/`EINVAL`/`EOPNOTSUPP` |
 | `SEEK_DATA`/`SEEK_HOLE` | Sparse-aware buffered copy | Plain sequential buffered copy |
@@ -68,12 +70,12 @@ a relative `Path=`) and writes `.trashinfo` before moving the entry. Missing
 kernel features degrade to plain POSIX without changing correctness; see
 `atex --caps`.
 
-Benchmark (`make bench`): 10,000-file scan+sort ~8 ms, stat all ~8-15 ms,
-single sort ~3-6 ms; 64 MiB copy ~35-60 ms depending on filesystem cache,
-and 2,000 small-file tree copy ~97 ms on btrfs (~34 ms on tmpfs), slightly
-faster than `cp -a`. On the
-same 2,000-file tree, recursive delete ties `rm -rf` (~50 ms) and `preflight`
-ties `find | wc -l` (~4.3 ms) while also counting bytes and checking free space.
+Benchmark (`make bench`): 10,000-file scan+sort ~7 ms, stat all ~4-6 ms,
+single sort ~3-6 ms; `atex ls -l` on 10,000 files ~18 ms vs `ls -l` ~46 ms;
+64 MiB copy ~35-60 ms depending on filesystem cache, and 2,000 small-file tree
+copy ~97 ms on btrfs (~34 ms on tmpfs), faster than `cp -a`. On the same
+2,000-file tree, recursive delete ties `rm -rf` (~50 ms) and `preflight` ties
+`find | wc -l` (~4.3 ms) while also counting bytes and checking free space.
 
 ### Safe file operations
 
@@ -93,6 +95,9 @@ ties `find | wc -l` (~4.3 ms) while also counting bytes and checking free space.
   avoids per-file temp files and path re-resolution while keeping the
   destination invisible until complete. Single-file copies still use a temp
   file plus atomic rename.
+- Big-directory metadata loading uses short-lived pthreads only while the call
+  is active (never a daemon or idle pool); small directories and single-core
+  systems stay sequential.
 - Cancellation checks run between chunks and entries; canceled operations
   remove their partial temp files and never leave a partial destination.
 
