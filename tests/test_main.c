@@ -239,7 +239,7 @@ static void test_config(const char *tmp) {
     AtxDirs dirs;
     AtxConfig cfg;
     AtxError err;
-    char dir[512], path[512];
+    char dir[256], path[512];
 
     setenv("HOME", tmp, 1);
     snprintf(dir, sizeof dir, "%s/cfg", tmp);

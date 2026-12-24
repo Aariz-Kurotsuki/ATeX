@@ -39,20 +39,26 @@ SRC_MODEL := \
 	src/model/places.c \
 	src/model/nav.c
 
+SRC_OPS := \
+	src/ops/util.c \
+	src/ops/trash.c \
+	src/ops/ops.c
+
 SRC_CLI := src/cli/main.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_FS := $(SRC_FS:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
+OBJ_OPS := $(SRC_OPS:.c=.o)
 OBJ_CLI := $(SRC_CLI:.c=.o)
-OBJ_TESTS := tests/test_main.o tests/test_fs.o tests/test_model.o tests/bench_scan.o
-DEPS := $(OBJ_CORE:.o=.d) $(OBJ_FS:.o=.d) $(OBJ_MODEL:.o=.d) $(OBJ_CLI:.o=.d) $(OBJ_TESTS:.o=.d)
+OBJ_TESTS := tests/test_main.o tests/test_fs.o tests/test_model.o tests/test_ops.o tests/bench_scan.o tests/bench_copy.o
+DEPS := $(OBJ_CORE:.o=.d) $(OBJ_FS:.o=.d) $(OBJ_MODEL:.o=.d) $(OBJ_OPS:.o=.d) $(OBJ_CLI:.o=.d) $(OBJ_TESTS:.o=.d)
 
 .PHONY: all clean test bench san install uninstall
 
 all: atex
 
-atex: $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI)
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI) $(LDLIBS)
+atex: $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_CLI)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_CLI) $(LDLIBS)
 
 %.o: %.c
 	$(CC) $(ALL_CFLAGS) -MMD -MP -c -o $@ $<
@@ -66,16 +72,24 @@ tests/run_fs_tests: $(OBJ_CORE) $(OBJ_FS) tests/test_fs.o
 tests/run_model_tests: $(OBJ_CORE) $(OBJ_MODEL) tests/test_model.o
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_MODEL) tests/test_model.o $(LDLIBS)
 
+tests/run_ops_tests: $(OBJ_CORE) $(OBJ_OPS) tests/test_ops.o
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_OPS) tests/test_ops.o $(LDLIBS)
+
 tests/bench_scan: $(OBJ_CORE) $(OBJ_FS) tests/bench_scan.o
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) tests/bench_scan.o $(LDLIBS)
 
-test: tests/run_tests tests/run_fs_tests tests/run_model_tests
+tests/bench_copy: $(OBJ_CORE) $(OBJ_OPS) tests/bench_copy.o
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_OPS) tests/bench_copy.o $(LDLIBS)
+
+test: tests/run_tests tests/run_fs_tests tests/run_model_tests tests/run_ops_tests
 	./tests/run_tests
 	./tests/run_fs_tests
 	./tests/run_model_tests
+	./tests/run_ops_tests
 
-bench: tests/bench_scan
+bench: tests/bench_scan tests/bench_copy
 	./tests/bench_scan 10000
+	./tests/bench_copy 2000
 
 san: clean
 	$(MAKE) CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1" \
@@ -89,6 +103,6 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/atex"
 
 clean:
-	rm -f atex tests/run_tests tests/run_fs_tests tests/run_model_tests tests/bench_scan $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI) $(OBJ_TESTS) $(DEPS)
+	rm -f atex tests/run_tests tests/run_fs_tests tests/run_model_tests tests/run_ops_tests tests/bench_scan tests/bench_copy $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_CLI) $(OBJ_TESTS) $(DEPS)
 
 -include $(DEPS)

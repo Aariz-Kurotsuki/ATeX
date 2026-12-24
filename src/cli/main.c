@@ -6,6 +6,7 @@
 #include "fs/entry.h"
 #include "fs/scan.h"
 #include "model/places.h"
+#include "ops/ops.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,9 +31,18 @@ static void print_usage(FILE *out) {
         "     [--no-dirs-first] [PATH]   list a directory\n"
         "  stat [--json] PATH            show metadata for one path\n"
         "  places [--json]               list places (home, XDG dirs, bookmarks, mounts)\n"
+        "  mkdir [-p] PATH...            create directories\n"
+        "  cp [-r] [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST\n"
+        "  mv [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST\n"
+        "  rm [-r] [--trash] PATH...     delete permanently, or move to trash\n"
+        "  preflight [-r] [--follow-symlinks] SRC... DST\n"
+        "                                report conflicts, bytes, free space\n"
         "  --caps                        show detected kernel/filesystem capabilities\n"
         "  -h, --help                    show this help\n"
-        "  -V, --version                 show version\n",
+        "  -V, --version                 show version\n"
+        "\n"
+        "Conflict policies: fail (default), skip, replace, keep-both, merge.\n"
+        "Exit codes: 0 success, 1 runtime error, 2 usage error.\n",
         ATX_VERSION);
 }
 
@@ -411,6 +421,276 @@ static int cmd_places(int argc, char **argv) {
     return 0;
 }
 
+static int report_error(const AtxError *err) {
+    fprintf(stderr, "atex: %s\n", err->message[0] ? err->message : "error");
+    return 1;
+}
+
+static int cmd_mkdir(int argc, char **argv) {
+    bool parents = false, end_opts = false;
+    const char **paths = calloc((size_t)argc + 1, sizeof *paths);
+    if (!paths) {
+        fprintf(stderr, "atex: out of memory\n");
+        return 1;
+    }
+    int npaths = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && (strcmp(arg, "-p") == 0 ||
+                                 strcmp(arg, "--parents") == 0)) {
+            parents = true;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "atex: unknown option: %s\n", arg);
+            free(paths);
+            return 2;
+        } else {
+            paths[npaths++] = arg;
+        }
+    }
+    if (npaths == 0) {
+        fprintf(stderr, "atex: mkdir requires at least one path\n");
+        free(paths);
+        return 2;
+    }
+    int status = 0;
+    for (int i = 0; i < npaths; i++) {
+        AtxError err;
+        atx_error_clear(&err);
+        if (atx_op_mkdir(paths[i], parents, &err) != 0) {
+            report_error(&err);
+            status = 1;
+        }
+    }
+    free(paths);
+    return status;
+}
+
+typedef struct {
+    bool recursive;
+    bool durable;
+    bool follow_symlinks;
+    bool json;
+    AtxConflictPolicy conflict;
+} OpArgs;
+
+static int parse_op_args(int argc, char **argv, OpArgs *o,
+                         const char ***operands, int *noperands) {
+    o->conflict = ATX_CONFLICT_FAIL;
+    *operands = calloc((size_t)argc + 1, sizeof **operands);
+    if (!*operands) {
+        fprintf(stderr, "atex: out of memory\n");
+        return -1;
+    }
+    int n = 0;
+    bool end_opts = false;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && (strcmp(arg, "-r") == 0 ||
+                                 strcmp(arg, "-R") == 0 ||
+                                 strcmp(arg, "--recursive") == 0)) {
+            o->recursive = true;
+        } else if (!end_opts && (strcmp(arg, "--durable") == 0)) {
+            o->durable = true;
+        } else if (!end_opts && (strcmp(arg, "--follow-symlinks") == 0 ||
+                                 strcmp(arg, "-L") == 0)) {
+            o->follow_symlinks = true;
+        } else if (!end_opts && strncmp(arg, "--conflict=", 11) == 0) {
+            if (atx_conflict_parse(arg + 11, &o->conflict) != 0) {
+                fprintf(stderr, "atex: unknown conflict policy: %s\n",
+                        arg + 11);
+                free(*operands);
+                *operands = NULL;
+                return -1;
+            }
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "atex: unknown option: %s\n", arg);
+            free(*operands);
+            *operands = NULL;
+            return -1;
+        } else {
+            (*operands)[n++] = arg;
+        }
+    }
+    *noperands = n;
+    return 0;
+}
+
+static int cmd_cp(int argc, char **argv) {
+    OpArgs o;
+    memset(&o, 0, sizeof o);
+    const char **args = NULL;
+    int nargs = 0;
+    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    if (nargs < 2) {
+        fprintf(stderr, "atex: cp requires SOURCE... DESTINATION\n");
+        free(args);
+        return 2;
+    }
+    const char *dst = args[nargs - 1];
+    AtxError err;
+    atx_error_clear(&err);
+    if (nargs > 2) {
+        struct stat st;
+        if (lstat(dst, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "atex: %s: target must be an existing directory\n",
+                    dst);
+            free(args);
+            return 1;
+        }
+    }
+    AtxCopyOptions opts;
+    atx_copy_options_init(&opts);
+    opts.recursive = o.recursive;
+    opts.durable = o.durable;
+    opts.follow_symlinks = o.follow_symlinks;
+    opts.conflict = o.conflict;
+    int status = 0;
+    for (int i = 0; i < nargs - 1; i++) {
+        atx_error_clear(&err);
+        if (atx_op_copy(args[i], dst, &opts, NULL, &err) != 0) {
+            report_error(&err);
+            status = 1;
+        }
+    }
+    free(args);
+    return status;
+}
+
+static int cmd_mv(int argc, char **argv) {
+    OpArgs o;
+    memset(&o, 0, sizeof o);
+    const char **args = NULL;
+    int nargs = 0;
+    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    if (nargs < 2) {
+        fprintf(stderr, "atex: mv requires SOURCE... DESTINATION\n");
+        free(args);
+        return 2;
+    }
+    const char *dst = args[nargs - 1];
+    if (nargs > 2) {
+        struct stat st;
+        if (lstat(dst, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "atex: %s: target must be an existing directory\n",
+                    dst);
+            free(args);
+            return 1;
+        }
+    }
+    AtxMoveOptions opts;
+    atx_move_options_init(&opts);
+    opts.durable = o.durable;
+    opts.follow_symlinks = o.follow_symlinks;
+    opts.conflict = o.conflict;
+    opts.recursive = true;
+    int status = 0;
+    for (int i = 0; i < nargs - 1; i++) {
+        AtxError err;
+        atx_error_clear(&err);
+        if (atx_op_move(args[i], dst, &opts, NULL, &err) != 0) {
+            report_error(&err);
+            status = 1;
+        }
+    }
+    free(args);
+    return status;
+}
+
+static int cmd_rm(int argc, char **argv) {
+    bool recursive = false, trash = false, end_opts = false;
+    const char **paths = calloc((size_t)argc + 1, sizeof *paths);
+    if (!paths) {
+        fprintf(stderr, "atex: out of memory\n");
+        return 1;
+    }
+    int npaths = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && (strcmp(arg, "-r") == 0 ||
+                                 strcmp(arg, "-R") == 0 ||
+                                 strcmp(arg, "--recursive") == 0)) {
+            recursive = true;
+        } else if (!end_opts && strcmp(arg, "--trash") == 0) {
+            trash = true;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "atex: unknown option: %s\n", arg);
+            free(paths);
+            return 2;
+        } else {
+            paths[npaths++] = arg;
+        }
+    }
+    if (npaths == 0) {
+        fprintf(stderr, "atex: rm requires at least one path\n");
+        free(paths);
+        return 2;
+    }
+    AtxDeleteOptions opts;
+    atx_delete_options_init(&opts);
+    opts.recursive = recursive;
+    opts.permanent = !trash;
+    int status = 0;
+    for (int i = 0; i < npaths; i++) {
+        AtxError err;
+        atx_error_clear(&err);
+        if (atx_op_delete(paths[i], &opts, NULL, NULL, &err) != 0) {
+            report_error(&err);
+            status = 1;
+        }
+    }
+    free(paths);
+    return status;
+}
+
+static int cmd_preflight(int argc, char **argv) {
+    OpArgs o;
+    memset(&o, 0, sizeof o);
+    const char **args = NULL;
+    int nargs = 0;
+    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    if (nargs < 2) {
+        fprintf(stderr, "atex: preflight requires SOURCE... DESTINATION\n");
+        free(args);
+        return 2;
+    }
+    AtxPreflightRequest req;
+    req.srcs = args;
+    req.nsrcs = (size_t)(nargs - 1);
+    req.dst = args[nargs - 1];
+    req.move = false;
+    req.recursive = o.recursive;
+    req.follow_symlinks = o.follow_symlinks;
+    req.conflict = o.conflict;
+    AtxPreflight pf;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_op_preflight(&req, &pf, &err) != 0) {
+        report_error(&err);
+        free(args);
+        return 1;
+    }
+    printf("entries=%" PRIu64 " files=%" PRIu64 " dirs=%" PRIu64
+           " bytes=%" PRIu64 " conflicts=%" PRIu64 " missing=%" PRIu64
+           " unreadable=%" PRIu64 " unsupported=%" PRIu64 "\n",
+           pf.entries, pf.files, pf.dirs, pf.bytes, pf.conflicts, pf.missing,
+           pf.unreadable, pf.unsupported);
+    if (pf.free_known) {
+        printf("free_bytes=%" PRIu64 " needed_bytes=%" PRIu64 " enough_space=%d\n",
+               pf.free_bytes, pf.needed_bytes, pf.enough_space ? 1 : 0);
+    } else {
+        printf("free_bytes=unknown needed_bytes=%" PRIu64 "\n",
+               pf.needed_bytes);
+    }
+    free(args);
+    return (pf.missing || pf.unreadable || pf.unsupported) ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) {
         print_usage(stdout);
@@ -429,6 +709,11 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "ls") == 0) return cmd_ls(argc - 2, argv + 2);
     if (strcmp(cmd, "stat") == 0) return cmd_stat(argc - 2, argv + 2);
     if (strcmp(cmd, "places") == 0) return cmd_places(argc - 2, argv + 2);
+    if (strcmp(cmd, "mkdir") == 0) return cmd_mkdir(argc - 2, argv + 2);
+    if (strcmp(cmd, "cp") == 0) return cmd_cp(argc - 2, argv + 2);
+    if (strcmp(cmd, "mv") == 0) return cmd_mv(argc - 2, argv + 2);
+    if (strcmp(cmd, "rm") == 0) return cmd_rm(argc - 2, argv + 2);
+    if (strcmp(cmd, "preflight") == 0) return cmd_preflight(argc - 2, argv + 2);
     fprintf(stderr, "atex: unknown command: %s\n", cmd);
     fprintf(stderr, "Try 'atex --help'.\n");
     return 2;

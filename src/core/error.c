@@ -24,6 +24,7 @@ const char *atx_error_code_name(AtxErrorCode code) {
         case ATX_ERR_NOT_EMPTY: return "directory not empty";
         case ATX_ERR_UNSUPPORTED: return "unsupported";
         case ATX_ERR_CANCELED: return "canceled";
+        case ATX_ERR_CROSS_DEVICE: return "cross-device link";
         case ATX_ERR_TOO_LARGE: return "too large";
     }
     return "unknown error";

@@ -11,7 +11,8 @@ small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 ```sh
 make              # build ./atex (headless CLI)
 make PORTABLE=1   # build without native CPU tuning
-make test         # run core tests
+make test         # run core, filesystem, model, and ops tests
+make bench        # run scan and copy benchmarks
 make san          # run tests/build with AddressSanitizer + UBSan
 make install      # install atex into /usr/local/bin
 ```
@@ -25,6 +26,11 @@ atex ls [-a] [-l] [--json] [--sort=name|size|type|modified] [--reverse]
         [--no-dirs-first] [PATH]
 atex stat [--json] PATH
 atex places [--json]
+atex mkdir [-p] PATH...
+atex cp [-r] [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST
+atex mv [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST
+atex rm [-r] [--trash] PATH...
+atex preflight [-r] [--follow-symlinks] SRC... DST
 ```
 
 The core provides error handling, lexical path helpers, XDG/ATLAS directory
@@ -48,14 +54,39 @@ probes, JSON-safe string escaping, and a read-only filesystem layer:
 | `-march=native` | Default build on x86_64 only | `make PORTABLE=1` disables it |
 | `d_type` from `readdir` | Directory scan kind detection | Lazy `fstatat` when `DT_UNKNOWN` |
 | `fstatat` on an open directory fd | Batch metadata loading | Per-entry path `lstat` if the fd cannot be opened |
+| `FICLONE` reflink | Copy engine tries it first (btrfs/XFS) | `copy_file_range`, then buffered `pread`/`pwrite` |
+| `copy_file_range` | Kernel-side copy, 1 MiB chunks | Buffered `pread`/`pwrite` loop on `ENOSYS`/`EXDEV`/`EINVAL`/`EOPNOTSUPP` |
+| `SEEK_DATA`/`SEEK_HOLE` | Sparse-aware buffered copy | Plain sequential buffered copy |
+| `renameat2(RENAME_NOREPLACE)` | Conflict-safe installs and trash names | `lstat` check + `rename` |
 
-Everything else currently uses plain POSIX/C99. Future accelerations (`FICLONE`,
-`copy_file_range`, `statx`, `openat2`, `renameat2`, `syncfs`, inotify) are
-feature-probed at runtime and always keep a plain fallback; see `atex --caps`.
-Currently all probes report available on this machine.
+Copy and move use temp files/directories next to the target plus atomic
+`rename`; cross-filesystem moves copy durably, then delete the source only
+after success. `--durable` adds `fsync` on copied files and destination
+directories (unsupported filesystems ignore the directory sync). Trash follows
+the freedesktop spec (`$XDG_DATA_HOME/Trash`, or mount-local `.Trash-$uid` with
+a relative `Path=`) and writes `.trashinfo` before moving the entry. Missing
+kernel features degrade to plain POSIX without changing correctness; see
+`atex --caps`.
 
-Benchmark (`make bench`, 10,000 files): scan+sort (names only) ~9 ms, stat all
-~8 ms, single sort ~4 ms.
+Benchmark (`make bench`): 10,000-file scan+sort ~8 ms, stat all ~8-15 ms,
+single sort ~4-6 ms; 64 MiB copy ~40 ms (~1.5 GB/s) and 2,000 small-file tree
+copy ~76 ms.
+
+### Safe file operations
+
+- Conflict policies: `fail` (default), `skip`, `replace`, `keep-both`, and
+  `merge` (directories merge recursively; non-directory conflicts keep the
+  existing entry and store the incoming one as `name (1)`).
+- Symlinks are copied as links by default; `--follow-symlinks` follows them
+  with loop detection. Odd filenames (spaces, newlines, non-UTF-8) are handled
+  as opaque bytes.
+- Deletion is permanent by default in the CLI (`rm`); `--trash` uses the
+  freedesktop trash. `rm` refuses `/`, `.`, and `..`.
+- `preflight` reports entry/file/dir counts, bytes, conflicts, missing and
+  unreadable entries, unsupported types, and free space without changing
+  anything.
+- Cancellation checks run between chunks and entries; canceled operations
+  remove their partial temp files and never leave a partial destination.
 
 The navigation model provides places (Home, XDG user dirs from
 `user-dirs.dirs`, root, Trash, GTK bookmarks with percent-decoding, and local
@@ -66,8 +97,8 @@ they never make startup fail.
 CLI exit codes: `0` success, `1` runtime/filesystem error, `2` usage error.
 Errors include the failing path and reason, never a crash.
 
-Safe file operations, trash, inotify watching, optional `atfind` search
-integration, `status.json`, and the GTK UI follow in later milestones.
+inotify watching, optional `atfind` search integration, `status.json`, and the
+GTK UI follow in later milestones.
 
 ## Rules
 

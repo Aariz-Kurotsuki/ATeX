@@ -16,6 +16,7 @@ typedef enum {
     ATX_ERR_NOT_EMPTY,
     ATX_ERR_UNSUPPORTED,
     ATX_ERR_CANCELED,
+    ATX_ERR_CROSS_DEVICE,
     ATX_ERR_TOO_LARGE
 } AtxErrorCode;
 
