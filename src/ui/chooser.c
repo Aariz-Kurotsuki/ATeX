@@ -36,6 +36,7 @@ typedef struct {
     GtkWidget *back_btn;
     GtkWidget *fwd_btn;
     GtkWidget *up_btn;
+    GtkWidget *name_entry;
     AtxPlaces places;
     char *current;
     char *pending_select;
@@ -43,8 +44,11 @@ typedef struct {
     int hist_idx;
     guint gen;
     bool destroying;
+    bool multiple;
     gint refs;
 } Chooser;
+
+static Chooser *active_chooser = NULL;
 
 static void chooser_ref(Chooser *ch) {
     if (ch) g_atomic_int_inc(&ch->refs);
@@ -101,6 +105,21 @@ static const char *ch_place_icon(const AtxPlace *p) {
     return "folder-symbolic";
 }
 
+static bool ch_valid_save_name(const char *name) {
+    if (!name) return false;
+    while (*name == ' ' || *name == '\t') name++;
+    size_t len = strlen(name);
+    while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '\t')) len--;
+    if (len == 0) return false;
+    if ((len == 1 && name[0] == '.') ||
+        (len == 2 && name[0] == '.' && name[1] == '.'))
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        if (name[i] == '/' || name[i] == '\0') return false;
+    }
+    return true;
+}
+
 static void ch_update_buttons(Chooser *ch) {
     if (!ch || ch->destroying || !ch->dialog) return;
     size_t n = 0;
@@ -108,25 +127,68 @@ static void ch_update_buttons(Chooser *ch) {
     bool valid = false;
     char line[512];
     line[0] = '\0';
-    if (n == 1 && paths[0]) {
-        const char *base = strrchr(paths[0], '/');
-        base = (base && base[1]) ? base + 1 : paths[0];
-        bool dir = ch_is_dir(paths[0]);
-        if (ch->mode == ATX_CHOOSER_FOLDER)
-            valid = dir;
-        else
-            valid = !dir;
-        snprintf(line, sizeof line, "%s: %s", dir ? "Folder" : "File", base);
-    } else if (n > 1) {
-        snprintf(line, sizeof line, "%zu items selected", n);
-    } else {
+    if (ch->mode == ATX_CHOOSER_SAVE) {
+        const char *name = ch->name_entry
+                               ? gtk_entry_get_text(GTK_ENTRY(ch->name_entry))
+                               : "";
+        valid = ch->current && ch_is_dir(ch->current) &&
+                ch_valid_save_name(name);
         const AtxDirListing *l =
             atx_file_view_get_listing(ATX_FILE_VIEW(ch->view));
         size_t total = l ? l->count : 0;
-        snprintf(line, sizeof line, "%zu item%s", total,
-                 total == 1 ? "" : "s");
-        valid = ch->mode == ATX_CHOOSER_FOLDER && ch->current &&
-                ch_is_dir(ch->current);
+        const char *base =
+            ch->current ? strrchr(ch->current, '/') : NULL;
+        base = (base && base[1]) ? base + 1 : (ch->current ? ch->current : "");
+        snprintf(line, sizeof line, "Save in %s  \xc2\xb7  %zu item%s", base,
+                 total, total == 1 ? "" : "s");
+    } else if (ch->mode == ATX_CHOOSER_FOLDER) {
+        if (n == 1 && paths[0] && ch_is_dir(paths[0])) {
+            const char *base = strrchr(paths[0], '/');
+            base = (base && base[1]) ? base + 1 : paths[0];
+            snprintf(line, sizeof line, "Folder: %s", base);
+            valid = true;
+        } else if (n == 1 && paths[0]) {
+            snprintf(line, sizeof line, "Please choose a folder");
+        } else if (n > 1) {
+            snprintf(line, sizeof line, "Please choose one folder");
+        } else {
+            const AtxDirListing *l =
+                atx_file_view_get_listing(ATX_FILE_VIEW(ch->view));
+            size_t total = l ? l->count : 0;
+            snprintf(line, sizeof line, "%zu item%s", total,
+                     total == 1 ? "" : "s");
+            valid = ch->current && ch_is_dir(ch->current);
+        }
+    } else {
+        size_t files = 0;
+        const char *first_file = NULL;
+        for (size_t i = 0; i < n; i++) {
+            if (paths[i] && !ch_is_dir(paths[i])) {
+                if (!first_file) first_file = paths[i];
+                files++;
+            }
+        }
+        if (files == 1 && n == 1 && first_file) {
+            const char *base = strrchr(first_file, '/');
+            base = (base && base[1]) ? base + 1 : first_file;
+            snprintf(line, sizeof line, "File: %s", base);
+            valid = true;
+        } else if (files > 0) {
+            snprintf(line, sizeof line, "%zu files selected", files);
+            valid = ch->multiple || files == 1;
+            if (!ch->multiple && files > 1)
+                snprintf(line, sizeof line, "Select one file");
+        } else if (n == 1 && paths[0]) {
+            const char *base = strrchr(paths[0], '/');
+            base = (base && base[1]) ? base + 1 : paths[0];
+            snprintf(line, sizeof line, "Folder: %s", base);
+        } else {
+            const AtxDirListing *l =
+                atx_file_view_get_listing(ATX_FILE_VIEW(ch->view));
+            size_t total = l ? l->count : 0;
+            snprintf(line, sizeof line, "%zu item%s", total,
+                     total == 1 ? "" : "s");
+        }
     }
     gtk_dialog_set_response_sensitive(GTK_DIALOG(ch->dialog),
                                       GTK_RESPONSE_ACCEPT, valid);
@@ -411,7 +473,16 @@ static void ch_view_activate(AtxFileView *view, const char *path,
         ch_navigate(ch, path, true);
         return;
     }
-    if (ch->mode == ATX_CHOOSER_FILE)
+    if (ch->mode == ATX_CHOOSER_SAVE) {
+        const char *base = strrchr(path, '/');
+        base = base && base[1] ? base + 1 : path;
+        if (ch->name_entry) {
+            gtk_entry_set_text(GTK_ENTRY(ch->name_entry), base);
+            ch_update_buttons(ch);
+        }
+        return;
+    }
+    if (ch->mode == ATX_CHOOSER_FILE && !ch->multiple)
         gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
 }
 
@@ -461,19 +532,110 @@ static void ch_on_dialog_destroy(GtkWidget *widget, gpointer data) {
     ch->back_btn = NULL;
     ch->fwd_btn = NULL;
     ch->up_btn = NULL;
+    ch->name_entry = NULL;
 }
 
-char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
-                      const AtxConfig *cfg, const char *title,
-                      const char *initial_path, AtxChooserMode mode,
-                      const char *accept_label) {
-    if (!dirs) return NULL;
+static void ch_name_changed(GtkEditable *editable, gpointer data) {
+    (void)editable;
+    ch_update_buttons(data);
+}
+
+static void ch_name_activate(GtkEntry *entry, gpointer data) {
+    (void)entry;
+    Chooser *ch = data;
+    if (!ch || ch->destroying || !ch->dialog) return;
+    GtkWidget *accept = gtk_dialog_get_widget_for_response(
+        GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+    if (accept && gtk_widget_get_sensitive(accept))
+        gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+}
+
+static char **ch_collect_paths(Chooser *ch) {
+    if (!ch || ch->destroying || !ch->view) return NULL;
+    char **out = NULL;
+    size_t count = 0;
+    if (ch->mode == ATX_CHOOSER_SAVE) {
+        const char *raw = ch->name_entry
+                              ? gtk_entry_get_text(GTK_ENTRY(ch->name_entry))
+                              : "";
+        char *name = g_strdup(raw ? raw : "");
+        char *start = name;
+        if (name) {
+            size_t len = strlen(name);
+            while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '\t'))
+                name[--len] = '\0';
+            while (*start == ' ' || *start == '\t') start++;
+        }
+        if (name && ch_valid_save_name(start)) {
+            AtxError err;
+            atx_error_clear(&err);
+            char *joined = ch->current && ch_is_dir(ch->current)
+                               ? atx_path_join(ch->current, start, &err)
+                               : NULL;
+            if (joined) {
+                char *norm = atx_path_normalize(joined, &err);
+                g_free(joined);
+                if (norm) {
+                    out = g_new0(char *, 2);
+                    out[0] = norm;
+                    count = 1;
+                }
+            }
+        }
+        g_free(name);
+        (void)count;
+        return out;
+    }
+    size_t n = 0;
+    char **sel = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ch->view), &n);
+    GPtrArray *arr = g_ptr_array_new();
+    if (ch->mode == ATX_CHOOSER_FOLDER) {
+        if (n == 1 && sel[0] && ch_is_dir(sel[0]))
+            g_ptr_array_add(arr, g_strdup(sel[0]));
+        else if (n == 0 && ch->current && ch_is_dir(ch->current))
+            g_ptr_array_add(arr, g_strdup(ch->current));
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            if (sel[i] && !ch_is_dir(sel[i]))
+                g_ptr_array_add(arr, g_strdup(sel[i]));
+        }
+        if (!ch->multiple && arr->len > 1) g_ptr_array_set_size(arr, 0);
+    }
+    g_strfreev(sel);
+    if (arr->len == 0) {
+        g_ptr_array_free(arr, TRUE);
+        return NULL;
+    }
+    out = g_new0(char *, arr->len + 1);
+    for (guint i = 0; i < arr->len; i++)
+        out[i] = g_strdup(g_ptr_array_index(arr, i));
+    g_ptr_array_free(arr, TRUE);
+    return out;
+}
+
+bool atx_chooser_active(void) { return active_chooser != NULL; }
+
+void atx_chooser_cancel_active(void) {
+    Chooser *ch = active_chooser;
+    if (!ch || ch->destroying || !ch->dialog) return;
+    gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_CANCEL);
+}
+
+char **atx_chooser_run_paths(const AtxChooserOptions *opts) {
+    if (!opts || !opts->dirs) return NULL;
+    const AtxDirs *dirs = opts->dirs;
+    const AtxConfig *cfg = opts->cfg;
+    const char *title = opts->title;
+    const char *initial_path = opts->initial_path;
+    AtxChooserMode mode = opts->mode;
+    const char *accept_label = opts->accept_label;
     Chooser *ch = g_new0(Chooser, 1);
     g_atomic_int_set(&ch->refs, 1);
     ch->dirs = dirs;
     if (cfg) ch->cfg = *cfg;
     else atx_config_init(&ch->cfg);
     ch->mode = mode;
+    ch->multiple = opts->multiple && mode == ATX_CHOOSER_FILE;
     ch->home = g_strdup(dirs->home ? dirs->home : "/");
     ch->hist_idx = -1;
     AtxError perr;
@@ -485,7 +647,7 @@ char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
 
     GtkWidget *d = gtk_dialog_new_with_buttons(
         title && title[0] ? title : "Choose",
-        parent,
+        opts->parent,
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         "_Cancel", GTK_RESPONSE_CANCEL,
         accept_label && accept_label[0] ? accept_label : "_Select",
@@ -566,6 +728,29 @@ char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
     gtk_paned_set_position(GTK_PANED(paned), 190);
     gtk_box_pack_start(GTK_BOX(vbox), paned, TRUE, TRUE, 0);
 
+    if (mode == ATX_CHOOSER_SAVE) {
+        GtkWidget *namebar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_style_context_add_class(gtk_widget_get_style_context(namebar),
+                                    "atex-chooser-footer");
+        GtkWidget *nlbl = gtk_label_new("Name:");
+        gtk_box_pack_start(GTK_BOX(namebar), nlbl, FALSE, FALSE, 0);
+        ch->name_entry = gtk_entry_new();
+        gtk_widget_set_hexpand(ch->name_entry, TRUE);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ch->name_entry),
+                                       "File name");
+        gtk_style_context_add_class(
+            gtk_widget_get_style_context(ch->name_entry), "atex-addr");
+        if (opts->suggested_name && opts->suggested_name[0])
+            gtk_entry_set_text(GTK_ENTRY(ch->name_entry),
+                               opts->suggested_name);
+        g_signal_connect(ch->name_entry, "changed",
+                         G_CALLBACK(ch_name_changed), ch);
+        g_signal_connect(ch->name_entry, "activate",
+                         G_CALLBACK(ch_name_activate), ch);
+        gtk_box_pack_start(GTK_BOX(namebar), ch->name_entry, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(vbox), namebar, FALSE, FALSE, 0);
+    }
+
     /* Footer with selection/summary */
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(footer),
@@ -602,6 +787,16 @@ char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
             } else if (mode == ATX_CHOOSER_FILE) {
                 start_file = g_strdup(abs);
                 start_dir = atx_path_dirname_dup(abs, &err);
+            } else if (mode == ATX_CHOOSER_SAVE) {
+                start_dir = atx_path_dirname_dup(abs, &err);
+                if (ch->name_entry &&
+                    gtk_entry_get_text_length(GTK_ENTRY(ch->name_entry)) == 0) {
+                    char *base = atx_path_basename_dup(abs, &err);
+                    if (base) {
+                        gtk_entry_set_text(GTK_ENTRY(ch->name_entry), base);
+                        g_free(base);
+                    }
+                }
             }
         }
         if (!start_dir) g_free(abs);
@@ -623,31 +818,38 @@ char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
 
     gtk_widget_show_all(d);
     gtk_window_present(GTK_WINDOW(d));
+    if (ch->name_entry) gtk_widget_grab_focus(ch->name_entry);
 
-    char *result = NULL;
+    char **result = NULL;
+    active_chooser = ch;
     int resp = gtk_dialog_run(GTK_DIALOG(d));
-    if (resp == GTK_RESPONSE_ACCEPT && !ch->destroying) {
-        if (ch->mode == ATX_CHOOSER_FILE) {
-            size_t n = 0;
-            char **paths =
-                atx_file_view_get_selected_paths(ATX_FILE_VIEW(ch->view), &n);
-            if (n == 1 && paths[0] && !ch_is_dir(paths[0]))
-                result = g_strdup(paths[0]);
-            g_strfreev(paths);
-        } else {
-            size_t n = 0;
-            char **paths =
-                atx_file_view_get_selected_paths(ATX_FILE_VIEW(ch->view), &n);
-            if (n == 1 && paths[0] && ch_is_dir(paths[0]))
-                result = g_strdup(paths[0]);
-            else if (n == 0 && ch->current && ch_is_dir(ch->current))
-                result = g_strdup(ch->current);
-            g_strfreev(paths);
-        }
-    }
+    if (active_chooser == ch) active_chooser = NULL;
+    if (resp == GTK_RESPONSE_ACCEPT && !ch->destroying)
+        result = ch_collect_paths(ch);
     ch->destroying = true;
     ch->gen++;
     gtk_widget_destroy(d);
     chooser_unref(ch);
+    return result;
+}
+
+char *atx_chooser_run(GtkWindow *parent, const AtxDirs *dirs,
+                      const AtxConfig *cfg, const char *title,
+                      const char *initial_path, AtxChooserMode mode,
+                      const char *accept_label) {
+    AtxChooserOptions opts = {
+        .parent = parent,
+        .dirs = dirs,
+        .cfg = cfg,
+        .title = title,
+        .initial_path = initial_path,
+        .mode = mode,
+        .accept_label = accept_label,
+        .suggested_name = NULL,
+        .multiple = false,
+    };
+    char **paths = atx_chooser_run_paths(&opts);
+    char *result = (paths && paths[0]) ? g_strdup(paths[0]) : NULL;
+    g_strfreev(paths);
     return result;
 }

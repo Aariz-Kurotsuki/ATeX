@@ -26,7 +26,10 @@ make install-all  # install CLI and desktop UI system-wide (PREFIX=/usr/local)
 `make install-all PREFIX=/usr` or `DESTDIR=/some/staging` works for packaged
 system installs. The desktop entry registers ATEX as a file manager for
 directories; `atex-ui` finds its icon from the installed hicolor PNG sizes
-under `icons/` (16 to 512 px).
+under `icons/` (16 to 512 px). `install-ui` also installs the ATEX XDG portal
+file-chooser backend (`atex.portal` and its D-Bus service). Point
+`org.freedesktop.impl.portal.FileChooser` at `atex` in
+`xdg-desktop-portal/portals.conf` to use ATEX for app file pickers.
 
 ## Desktop UI (optional)
 
@@ -36,6 +39,7 @@ libraries; zlib is used for in-process archive extraction.
 
 ```sh
 ./atex-ui [PATH]
+./atex-ui --portal    # serve the XDG portal file chooser backend
 ```
 
 The UI is a File Explorer-style shell backed only by the headless core:
@@ -77,7 +81,9 @@ and Properties shows name, location, file type, human-readable size with
 exact bytes, size on disk, modified time, permissions and full path (plus the
 item count for folders). "Extract to…" opens ATEX's own file/folder chooser
 (quick-access places sidebar, editable path bar, async-scanned file list with
-the same columns and icons, and Cancel/Select actions). Extraction runs in process on zlib with validated entry paths
+the same columns and icons, and Cancel/Select actions). The same chooser also
+backs `atex-ui --portal` for XDG portal Open File / Save File requests
+(single or multiple files, folders and Save with a name field). Extraction runs in process on zlib with validated entry paths
 (no absolute paths, `..`, or symlink escapes), replaces files only after an
 overwrite confirmation, and rejects unsupported or malformed archives with a
 clear error. Details and List share Explorer-style columns (Name, Date

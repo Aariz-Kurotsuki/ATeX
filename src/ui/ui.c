@@ -33,6 +33,7 @@
 #include "ops/ops.h"
 #include "status/status.h"
 #include "ui/chooser.h"
+#include "ui/portal.h"
 #include "ui/fileview.h"
 #include "watch/watch.h"
 
@@ -6607,6 +6608,7 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
         atx_config_init(&ui->cfg);
         atx_error_clear(&err);
     }
+    atx_portal_attach(&ui->dirs, &ui->cfg);
     atx_desc_init(&ui->desc);
     if (atx_desc_load(&ui->desc, &ui->dirs, &err) != 0) {
         atx_desc_free(&ui->desc);
@@ -6674,6 +6676,7 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
     }
     gtk_widget_grab_focus(ui->view);
     gtk_main();
+    atx_portal_detach();
     /* Cleanup after main loop exits; window already destroyed. */
     ui_cleanup(ui);
     return 0;

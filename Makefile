@@ -9,6 +9,8 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 APPDIR ?= $(DATADIR)/applications
+PORTALDIR ?= $(DATADIR)/xdg-desktop-portal/portals
+DBUSSERVICEDIR ?= $(DATADIR)/dbus-1/services
 ICONROOT ?= $(DATADIR)/icons/hicolor
 ICONSIZES ?= 16 24 32 48 64 128 256 512
 
@@ -70,7 +72,7 @@ SRC_STATUS := src/status/status.c
 
 SRC_CLI := src/cli/main.c
 
-SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/ui.c src/ui/main.c
+SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/portal.c src/ui/ui.c src/ui/main.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_FS := $(SRC_FS:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -190,9 +192,14 @@ install: atex
 	install -m 0755 atex "$(DESTDIR)$(BINDIR)/atex"
 
 install-ui: atex-ui
-	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(APPDIR)"
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(APPDIR)" \
+	  "$(DESTDIR)$(PORTALDIR)" "$(DESTDIR)$(DBUSSERVICEDIR)"
 	install -m 0755 atex-ui "$(DESTDIR)$(BINDIR)/atex-ui"
 	install -m 0644 atex-ui.desktop "$(DESTDIR)$(APPDIR)/atex-ui.desktop"
+	install -m 0644 portal/atex.portal "$(DESTDIR)$(PORTALDIR)/atex.portal"
+	sed 's|@BINDIR@|$(BINDIR)|' portal/atex-ui.service.in > \
+	  "$(DESTDIR)$(DBUSSERVICEDIR)/org.freedesktop.impl.portal.desktop.atex.service"
+	chmod 0644 "$(DESTDIR)$(DBUSSERVICEDIR)/org.freedesktop.impl.portal.desktop.atex.service"
 	@for s in $(ICONSIZES); do \
 	  install -d "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps"; \
 	  install -m 0644 "icons/$${s}x$${s}/apps/atex.png" \
@@ -213,6 +220,8 @@ install-all: install install-ui
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/atex" "$(DESTDIR)$(BINDIR)/atex-ui" \
 	      "$(DESTDIR)$(APPDIR)/atex-ui.desktop" \
+	      "$(DESTDIR)$(PORTALDIR)/atex.portal" \
+	      "$(DESTDIR)$(DBUSSERVICEDIR)/org.freedesktop.impl.portal.desktop.atex.service" \
 	      "$(DESTDIR)$(ICONROOT)/scalable/apps/atex.svg"
 	@for s in $(ICONSIZES); do \
 	  rm -f "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps/atex.png"; \
