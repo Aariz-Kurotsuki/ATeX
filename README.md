@@ -6,7 +6,7 @@ headless C99 core with an optional GTK3 + Cairo desktop UI.
 The core is intentionally independent of any desktop toolkit: `make` builds a
 small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 
-![ATEX desktop UI in a blue Rose-style light theme — Home with pinned Quick access folders](docs/atex-ui.png "width=900")
+![ATEX desktop UI in a blue Rose-style light theme — Home with pinned Quick access folders](docs/atex-desktop.png "width=900")
 
 ## Documentation
 
