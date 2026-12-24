@@ -80,8 +80,13 @@ overwrite confirmation, and rejects unsupported or malformed archives with a
 clear error. Details and List share Explorer-style columns (Name, Date
 modified, Type and Size) with distinct file-type and folder icons, and show
 sizes adaptively in B, KB, MB, GB, TB and PB as the value crosses each 1024
-threshold. Grid is the default view: large icons with an optional short
-description under each name. More > Settings opens a tabbed dialog with live preview and saves on
+threshold. Pressing Enter on an image slides in a right-side preview sidebar
+with the image fitted to the panel; hovering reveals a Fullscreen button (also
+available by double-clicking the image), and below a separator it lists image
+metadata such as type, format, dimensions, colour mode, exact size, modified
+and accessed times and location. Esc closes the preview, and an in-app
+fullscreen window exits on Esc, F11 or its Exit button. Grid is the default
+view: large icons with an optional short description under each name. More > Settings opens a tabbed dialog with live preview and saves on
 close: the Theme tab has System plus Light, Dark, Midnight, Nord, Forest and
 Rose presets, a Custom mode, sixteen color pickers covering window, content,
 sidebar, header/toolbar, text, accent/selection, selection text, borders,

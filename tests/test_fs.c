@@ -385,6 +385,12 @@ static void test_entry_metadata(void) {
     CHECK_STR(atx_entry_icon_name("a.png", ATX_KIND_FILE, true),
               "image-x-generic");
     CHECK_STR(atx_entry_icon_name("x", ATX_KIND_DIR, true), "folder");
+    CHECK(atx_entry_is_image_name("photo.PNG"));
+    CHECK(atx_entry_is_image_name("pic.jpeg"));
+    CHECK(atx_entry_is_image_name("icon.svg"));
+    CHECK(!atx_entry_is_image_name("archive.tar.gz"));
+    CHECK(!atx_entry_is_image_name("readme"));
+    CHECK(!atx_entry_is_image_name(NULL));
 }
 
 int main(int argc, char **argv) {

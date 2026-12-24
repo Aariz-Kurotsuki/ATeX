@@ -55,4 +55,7 @@ const char *atx_entry_icon_name(const char *name, AtxEntryKind kind,
 /* Adaptive size string: B below 1 KiB, then KB/MB/GB/TB/PB in 1024 steps. */
 void atx_format_size(uint64_t bytes, char *buf, size_t n);
 
+/* True when the file name has a common image extension (case-insensitive). */
+bool atx_entry_is_image_name(const char *name);
+
 #endif

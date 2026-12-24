@@ -208,3 +208,18 @@ const char *atx_entry_icon_name(const char *name, AtxEntryKind kind,
         default: return "text-x-generic";
     }
 }
+
+
+bool atx_entry_is_image_name(const char *name) {
+    char ext[32];
+    if (!file_ext(name, ext, sizeof ext)) return false;
+    static const char *const image_exts[] = {
+        "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "webp",
+        "tif", "tiff", "svg", "ico", "ppm", "pgm", "pbm", "pnm",
+        "tga", "xpm", "xbm",
+    };
+    for (size_t i = 0; i < sizeof image_exts / sizeof image_exts[0]; i++) {
+        if (strcmp(ext, image_exts[i]) == 0) return true;
+    }
+    return false;
+}

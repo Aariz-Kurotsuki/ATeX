@@ -64,6 +64,21 @@ typedef struct {
     GtkWidget *sidebar;
     GtkWidget *sidebar_scroll;
     GtkWidget *paned;
+    GtkWidget *content_overlay;
+    GtkWidget *preview_revealer;
+    GtkWidget *preview_panel;
+    GtkWidget *preview_title;
+    GtkWidget *preview_image;
+    GtkWidget *preview_meta_grid;
+    GtkWidget *preview_fullscreen;
+    GdkPixbuf *preview_pixbuf;
+    GdkCursor *preview_hand_cursor;
+    char *preview_path;
+    char *preview_error;
+    int preview_orig_w;
+    int preview_orig_h;
+    bool preview_hover;
+    bool preview_fs_hover;
     GtkWidget *sb_drop_row;
     guint sb_idle; /* deferred sidebar rebuild after a drop */
     int sb_drop_mode; /* 0 none, 1 above, 2 below, 3 into */
@@ -125,6 +140,10 @@ static void ui_mount_device(AtxUi *ui, const char *device, const char *fstype,
                             const char *target);
 static void ui_open_admin_window(AtxUi *ui, const char *path);
 static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data);
+static void ui_preview_open(AtxUi *ui, const char *path);
+static void ui_preview_close(AtxUi *ui);
+
+#define UI_PREVIEW_MAX_FILE (64u * 1024u * 1024u)
 
 static char *display_for_path(const char *path, const char *home) {
     if (!path) return g_strdup("");
@@ -532,6 +551,14 @@ static void ui_update_view_controls(AtxUi *ui) {
 
 static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
     const char *new_path = listing->path;
+    if (ui->preview_path) {
+        char *pdir = g_path_get_dirname(ui->preview_path);
+        bool same = new_path && pdir && strcmp(pdir, new_path) == 0;
+        g_free(pdir);
+        struct stat pst;
+        bool exists = stat(ui->preview_path, &pst) == 0 && S_ISREG(pst.st_mode);
+        if (!same || !exists) ui_preview_close(ui);
+    }
     const char *old_path = atx_file_view_get_path(ATX_FILE_VIEW(ui->view));
     if (!old_path || strcmp(old_path, new_path) != 0)
         atx_file_view_clear_selection(ATX_FILE_VIEW(ui->view));
@@ -990,12 +1017,583 @@ static void ui_filter_changed(GtkEditable *editable, gpointer data) {
     ui_update_selection(ui);
 }
 
+/* ---------------- image preview sidebar ---------------- */
+
+static void ui_lookup_color(GtkWidget *w, const char *name,
+                            const GdkRGBA *fallback, GdkRGBA *out) {
+    GtkStyleContext *sc = w ? gtk_widget_get_style_context(w) : NULL;
+    if (sc && gtk_style_context_lookup_color(sc, name, out)) return;
+    *out = *fallback;
+}
+
+static void ui_round_rect(cairo_t *cr, double x, double y, double w,
+                          double h, double r) {
+    if (r > w / 2.0) r = w / 2.0;
+    if (r > h / 2.0) r = h / 2.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2.0, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2.0);
+    cairo_arc(cr, x + r, y + h - r, r, G_PI / 2.0, G_PI);
+    cairo_arc(cr, x + r, y + r, r, G_PI, 3.0 * G_PI / 2.0);
+    cairo_close_path(cr);
+}
+
+static void ui_preview_reset(AtxUi *ui) {
+    if (!ui) return;
+    g_clear_pointer(&ui->preview_pixbuf, g_object_unref);
+    g_clear_pointer(&ui->preview_path, g_free);
+    g_clear_pointer(&ui->preview_error, g_free);
+    ui->preview_orig_w = 0;
+    ui->preview_orig_h = 0;
+    ui->preview_hover = false;
+    ui->preview_fs_hover = false;
+    if (ui->preview_image) {
+        GdkWindow *win = gtk_widget_get_window(ui->preview_image);
+        if (win) gdk_window_set_cursor(win, NULL);
+    }
+    if (ui->preview_meta_grid) {
+        GList *children = gtk_container_get_children(
+            GTK_CONTAINER(ui->preview_meta_grid));
+        for (GList *l = children; l; l = l->next)
+            gtk_widget_destroy(GTK_WIDGET(l->data));
+        g_list_free(children);
+    }
+    if (ui->preview_title) gtk_label_set_text(GTK_LABEL(ui->preview_title), "Preview");
+    if (ui->preview_image) gtk_widget_queue_draw(ui->preview_image);
+}
+
+static void ui_preview_close(AtxUi *ui) {
+    if (!ui) return;
+    if (ui->preview_revealer)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(ui->preview_revealer),
+                                      FALSE);
+    if (ui->preview_fullscreen) {
+        GtkWidget *fw = ui->preview_fullscreen;
+        ui->preview_fullscreen = NULL;
+        gtk_widget_destroy(fw);
+    }
+    ui_preview_reset(ui);
+}
+
+static void ui_preview_close_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_preview_close(data);
+}
+
+static bool ui_preview_fs_rect(AtxUi *ui, int *x, int *y, int *w, int *h) {
+    if (!ui || !ui->preview_image || !ui->preview_pixbuf) return false;
+    int aw = gtk_widget_get_allocated_width(ui->preview_image);
+    int bw = 116, bh = 30, m = 10;
+    int bx = aw - bw - m;
+    if (bx < 6) bx = 6;
+    if (x) *x = bx;
+    if (y) *y = m;
+    if (w) *w = bw;
+    if (h) *h = bh;
+    return true;
+}
+
+static gboolean ui_preview_draw(GtkWidget *widget, cairo_t *cr,
+                                gpointer data) {
+    AtxUi *ui = data;
+    int w = gtk_widget_get_allocated_width(widget);
+    int h = gtk_widget_get_allocated_height(widget);
+    if (w <= 0 || h <= 0) return TRUE;
+    GdkRGBA fb_bg = {0.90, 0.91, 0.93, 1.0}, bg;
+    ui_lookup_color(widget, "atex_header_color", &fb_bg, &bg);
+    cairo_set_source_rgb(cr, bg.red, bg.green, bg.blue);
+    cairo_paint(cr);
+    if (ui && ui->preview_pixbuf) {
+        GdkPixbuf *pb = ui->preview_pixbuf;
+        int pw = gdk_pixbuf_get_width(pb);
+        int ph = gdk_pixbuf_get_height(pb);
+        if (pw > 0 && ph > 0) {
+            double avail_w = w - 24.0;
+            double avail_h = h - 24.0;
+            if (avail_w < 12.0) avail_w = 12.0;
+            if (avail_h < 12.0) avail_h = 12.0;
+            double sx = avail_w / (double)pw;
+            double sy = avail_h / (double)ph;
+            double scale = sx < sy ? sx : sy;
+            double dw = pw * scale, dh = ph * scale;
+            cairo_save(cr);
+            cairo_translate(cr, (w - dw) / 2.0, (h - dh) / 2.0);
+            cairo_scale(cr, scale, scale);
+            gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+            cairo_paint(cr);
+            cairo_restore(cr);
+        }
+        if (ui->preview_hover) {
+            int bx, by, bw, bh;
+            if (ui_preview_fs_rect(ui, &bx, &by, &bw, &bh)) {
+                GdkRGBA fb_menu = {0.98, 0.98, 0.99, 1.0}, menu;
+                GdkRGBA fb_hover = {0.85, 0.90, 0.98, 1.0}, hover;
+                GdkRGBA fb_border = {0.72, 0.75, 0.80, 1.0}, border;
+                GdkRGBA fb_text = {0.12, 0.13, 0.15, 1.0}, text;
+                ui_lookup_color(widget, "atex_menu_color", &fb_menu, &menu);
+                ui_lookup_color(widget, "atex_hover_color", &fb_hover, &hover);
+                ui_lookup_color(widget, "atex_border_color", &fb_border,
+                                &border);
+                ui_lookup_color(widget, "atex_text_color", &fb_text, &text);
+                GdkRGBA fill = ui->preview_fs_hover ? hover : menu;
+                cairo_set_source_rgba(cr, fill.red, fill.green, fill.blue, 0.96);
+                ui_round_rect(cr, bx, by, bw, bh, 8.0);
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgba(cr, border.red, border.green, border.blue,
+                                      0.90);
+                cairo_set_line_width(cr, 1.0);
+                cairo_stroke(cr);
+                PangoLayout *layout = pango_cairo_create_layout(cr);
+                PangoFontDescription *fd =
+                    pango_font_description_from_string("Sans 9");
+                pango_layout_set_font_description(layout, fd);
+                pango_font_description_free(fd);
+                pango_layout_set_text(layout, "Fullscreen", -1);
+                PangoRectangle logical;
+                pango_layout_get_pixel_extents(layout, NULL, &logical);
+                cairo_set_source_rgb(cr, text.red, text.green, text.blue);
+                cairo_move_to(cr, bx + (bw - logical.width) / 2.0,
+                              by + (bh - logical.height) / 2.0);
+                pango_cairo_show_layout(cr, layout);
+                g_object_unref(layout);
+            }
+        }
+    } else {
+        const char *msg =
+            (ui && ui->preview_error)
+                ? ui->preview_error
+                : "Select an image and press Enter to preview";
+        PangoLayout *layout = pango_cairo_create_layout(cr);
+        PangoFontDescription *fd =
+            pango_font_description_from_string("Sans 10");
+        pango_layout_set_font_description(layout, fd);
+        pango_font_description_free(fd);
+        pango_layout_set_width(layout, (w - 40) * PANGO_SCALE);
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+        pango_layout_set_text(layout, msg, -1);
+        GdkRGBA fb_text = {0.15, 0.16, 0.20, 1.0}, text;
+        ui_lookup_color(widget, "atex_text_color", &fb_text, &text);
+        cairo_set_source_rgba(cr, text.red, text.green, text.blue, 0.72);
+        int tw, th;
+        pango_layout_get_pixel_size(layout, &tw, &th);
+        cairo_move_to(cr, (w - tw) / 2.0, (h - th) / 2.0);
+        pango_cairo_show_layout(cr, layout);
+        g_object_unref(layout);
+    }
+    return TRUE;
+}
+
+static gboolean ui_preview_enter(GtkWidget *widget, GdkEventCrossing *ev,
+                                 gpointer data) {
+    (void)widget;
+    (void)ev;
+    AtxUi *ui = data;
+    if (ui) {
+        ui->preview_hover = true;
+        if (ui->preview_image) gtk_widget_queue_draw(ui->preview_image);
+    }
+    return FALSE;
+}
+
+static gboolean ui_preview_leave(GtkWidget *widget, GdkEventCrossing *ev,
+                                 gpointer data) {
+    (void)ev;
+    AtxUi *ui = data;
+    if (ui) {
+        ui->preview_hover = false;
+        ui->preview_fs_hover = false;
+        GdkWindow *win = gtk_widget_get_window(widget);
+        if (win) gdk_window_set_cursor(win, NULL);
+        gtk_widget_queue_draw(widget);
+    }
+    return FALSE;
+}
+
+static gboolean ui_preview_motion(GtkWidget *widget, GdkEventMotion *ev,
+                                  gpointer data) {
+    AtxUi *ui = data;
+    if (!ui) return FALSE;
+    int x, y, bw, bh;
+    bool over = false;
+    if (ui_preview_fs_rect(ui, &x, &y, &bw, &bh))
+        over = ev->x >= x && ev->x < x + bw && ev->y >= y && ev->y < y + bh;
+    if (over != ui->preview_fs_hover) {
+        ui->preview_fs_hover = over;
+        GdkWindow *win = gtk_widget_get_window(widget);
+        if (win) {
+            if (over) {
+                if (!ui->preview_hand_cursor) {
+                    GdkDisplay *disp = gdk_window_get_display(win);
+                    ui->preview_hand_cursor =
+                        gdk_cursor_new_for_display(disp, GDK_HAND2);
+                }
+                gdk_window_set_cursor(win, ui->preview_hand_cursor);
+            } else {
+                gdk_window_set_cursor(win, NULL);
+            }
+        }
+        gtk_widget_queue_draw(widget);
+    }
+    return FALSE;
+}
+
+static gboolean ui_fullscreen_draw(GtkWidget *widget, cairo_t *cr,
+                                   gpointer data) {
+    (void)data;
+    int w = gtk_widget_get_allocated_width(widget);
+    int h = gtk_widget_get_allocated_height(widget);
+    if (w <= 0 || h <= 0) return TRUE;
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_paint(cr);
+    GdkPixbuf *pb =
+        g_object_get_data(G_OBJECT(widget), "atx-fullscreen-pixbuf");
+    if (!pb) return TRUE;
+    int pw = gdk_pixbuf_get_width(pb);
+    int ph = gdk_pixbuf_get_height(pb);
+    if (pw <= 0 || ph <= 0) return TRUE;
+    double sx = (double)w / (double)pw;
+    double sy = (double)h / (double)ph;
+    double scale = sx < sy ? sx : sy;
+    double dw = pw * scale, dh = ph * scale;
+    cairo_save(cr);
+    cairo_translate(cr, (w - dw) / 2.0, (h - dh) / 2.0);
+    cairo_scale(cr, scale, scale);
+    gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    return TRUE;
+}
+
+static gboolean ui_fullscreen_key(GtkWidget *widget, GdkEventKey *ev,
+                                  gpointer data) {
+    (void)data;
+    if (ev->keyval == GDK_KEY_Escape || ev->keyval == GDK_KEY_q ||
+        ev->keyval == GDK_KEY_Q || ev->keyval == GDK_KEY_F11) {
+        gtk_widget_destroy(widget);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void ui_fullscreen_destroy(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    AtxUi *ui = data;
+    if (ui) ui->preview_fullscreen = NULL;
+}
+
+static void ui_preview_fullscreen_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui || !ui->preview_path) return;
+    if (ui->preview_fullscreen) {
+        gtk_window_present(GTK_WINDOW(ui->preview_fullscreen));
+        return;
+    }
+    GdkDisplay *disp = gtk_widget_get_display(ui->window);
+    GdkMonitor *mon =
+        disp ? gdk_display_get_primary_monitor(disp) : NULL;
+    if (!mon && disp) mon = gdk_display_get_monitor(disp, 0);
+    GdkRectangle geom = {0, 0, 1920, 1080};
+    if (mon) gdk_monitor_get_geometry(mon, &geom);
+    int sw = geom.width > 0 ? geom.width : 1920;
+    int sh = geom.height > 0 ? geom.height : 1080;
+    GdkPixbuf *pb = NULL;
+    struct stat st;
+    if (stat(ui->preview_path, &st) == 0 &&
+        (uint64_t)st.st_size <= UI_PREVIEW_MAX_FILE) {
+        GError *err = NULL;
+        pb = gdk_pixbuf_new_from_file_at_scale(ui->preview_path, sw, sh, TRUE,
+                                               &err);
+        if (err) g_error_free(err);
+    }
+    if (!pb && ui->preview_pixbuf) pb = g_object_ref(ui->preview_pixbuf);
+    if (!pb) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                        "Cannot open this image in fullscreen.");
+        return;
+    }
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "ATEX Image Preview");
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(ui->window));
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(win), TRUE);
+    gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(win), sw, sh);
+    gtk_window_move(GTK_WINDOW(win), geom.x, geom.y);
+    gtk_style_context_add_class(gtk_widget_get_style_context(win),
+                                "atex-fullscreen");
+    GtkWidget *overlay = gtk_overlay_new();
+    GtkWidget *area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(area, TRUE);
+    gtk_widget_set_vexpand(area, TRUE);
+    g_object_set_data_full(G_OBJECT(area), "atx-fullscreen-pixbuf", pb,
+                           g_object_unref);
+    g_signal_connect(area, "draw", G_CALLBACK(ui_fullscreen_draw), NULL);
+    gtk_container_add(GTK_CONTAINER(overlay), area);
+    GtkWidget *exit_btn = gtk_button_new_with_label("Exit fullscreen (Esc)");
+    gtk_style_context_add_class(gtk_widget_get_style_context(exit_btn),
+                                "atex-fullscreen-exit");
+    gtk_widget_set_halign(exit_btn, GTK_ALIGN_END);
+    gtk_widget_set_valign(exit_btn, GTK_ALIGN_START);
+    gtk_widget_set_margin_end(exit_btn, 18);
+    gtk_widget_set_margin_top(exit_btn, 18);
+    g_signal_connect_swapped(exit_btn, "clicked",
+                             G_CALLBACK(gtk_widget_destroy), win);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), exit_btn);
+    gtk_container_add(GTK_CONTAINER(win), overlay);
+    g_signal_connect(win, "key-press-event", G_CALLBACK(ui_fullscreen_key),
+                     ui);
+    g_signal_connect(win, "destroy", G_CALLBACK(ui_fullscreen_destroy), ui);
+    ui->preview_fullscreen = win;
+    gtk_widget_show_all(win);
+    gtk_window_resize(GTK_WINDOW(win), sw, sh);
+    gtk_window_move(GTK_WINDOW(win), geom.x, geom.y);
+    gtk_window_fullscreen(GTK_WINDOW(win));
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+static gboolean ui_preview_button(GtkWidget *widget, GdkEventButton *ev,
+                                  gpointer data) {
+    (void)widget;
+    AtxUi *ui = data;
+    if (!ui || ev->button != 1) return FALSE;
+    int x, y, bw, bh;
+    if (ui_preview_fs_rect(ui, &x, &y, &bw, &bh) && ev->x >= x &&
+        ev->x < x + bw && ev->y >= y && ev->y < y + bh) {
+        if (ev->type == GDK_BUTTON_PRESS) {
+            ui_preview_fullscreen_clicked(NULL, ui);
+            return TRUE;
+        }
+    }
+    if (ev->type == GDK_2BUTTON_PRESS && ui->preview_pixbuf) {
+        ui_preview_fullscreen_clicked(NULL, ui);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void ui_preview_add_row(GtkWidget *grid, int row, const char *key,
+                               const char *value) {
+    GtkWidget *k = gtk_label_new(key);
+    gtk_label_set_xalign(GTK_LABEL(k), 0.0f);
+    gtk_widget_set_valign(k, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(k),
+                                "atex-preview-key");
+    GtkWidget *v = gtk_label_new(value ? value : "");
+    gtk_label_set_xalign(GTK_LABEL(v), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(v), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(v), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(v), 28);
+    gtk_label_set_selectable(GTK_LABEL(v), TRUE);
+    gtk_widget_set_hexpand(v, TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(v),
+                                "atex-preview-val");
+    gtk_grid_attach(GTK_GRID(grid), k, 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), v, 1, row, 1, 1);
+    gtk_widget_show(k);
+    gtk_widget_show(v);
+}
+
+static void ui_preview_open(AtxUi *ui, const char *path) {
+    if (!ui || !path || !ui->preview_revealer || !ui->preview_image) return;
+    ui_preview_reset(ui);
+    ui->preview_path = g_strdup(path);
+    char *base = g_path_get_basename(path);
+    if (ui->preview_title)
+        gtk_label_set_text(GTK_LABEL(ui->preview_title),
+                           (base && base[0]) ? base : "Preview");
+    if (ui->preview_panel) gtk_widget_set_tooltip_text(ui->preview_panel, path);
+    struct stat st;
+    memset(&st, 0, sizeof st);
+    bool have_st = stat(path, &st) == 0;
+    int ow = 0, oh = 0;
+    GdkPixbufFormat *fmt = gdk_pixbuf_get_file_info(path, &ow, &oh);
+    char *fmt_desc = fmt ? gdk_pixbuf_format_get_description(fmt) : NULL;
+    bool too_big =
+        have_st && (uint64_t)st.st_size > (uint64_t)UI_PREVIEW_MAX_FILE;
+    if (too_big) {
+        ui->preview_error = g_strdup("Image is too large to preview");
+    } else {
+        GError *err = NULL;
+        GdkPixbuf *pb =
+            gdk_pixbuf_new_from_file_at_scale(path, 900, 900, TRUE, &err);
+        if (!pb) {
+            ui->preview_error = g_strdup_printf(
+                "Cannot preview image%s%s",
+                (err && err->message) ? ": " : "",
+                (err && err->message) ? err->message : "");
+            if (err) g_error_free(err);
+        } else {
+            ui->preview_pixbuf = pb;
+            if (ow <= 0) ow = gdk_pixbuf_get_width(pb);
+            if (oh <= 0) oh = gdk_pixbuf_get_height(pb);
+        }
+    }
+    ui->preview_orig_w = ow;
+    ui->preview_orig_h = oh;
+
+    GtkWidget *grid = ui->preview_meta_grid;
+    if (grid) {
+        int row = 0;
+        if (base && base[0])
+            ui_preview_add_row(grid, row++, "Name", base);
+        if (have_st) {
+            char type[96];
+            atx_entry_type_label(path, atx_entry_kind_from_mode(st.st_mode),
+                                 true, type, sizeof type);
+            ui_preview_add_row(grid, row++, "Type", type);
+        }
+        if (fmt_desc && fmt_desc[0])
+            ui_preview_add_row(grid, row++, "Format", fmt_desc);
+        if (ow > 0 && oh > 0) {
+            double mp = ((double)ow * (double)oh) / 1000000.0;
+            char dim[96];
+            snprintf(dim, sizeof dim, "%d \xC3\x97 %d (%.1f MP)", ow, oh, mp);
+            ui_preview_add_row(grid, row++, "Dimensions", dim);
+        } else {
+            ui_preview_add_row(grid, row++, "Dimensions", "Unknown");
+        }
+        if (ui->preview_pixbuf) {
+            int nch = gdk_pixbuf_get_n_channels(ui->preview_pixbuf);
+            bool alpha = gdk_pixbuf_get_has_alpha(ui->preview_pixbuf);
+            const char *color;
+            if (nch >= 4) color = alpha ? "RGBA" : "RGB";
+            else if (nch == 3) color = "RGB";
+            else if (nch == 2) color = "Grayscale + alpha";
+            else color = "Grayscale";
+            char cbuf[64];
+            snprintf(cbuf, sizeof cbuf, "%s (%d-bit)", color, nch * 8);
+            ui_preview_add_row(grid, row++, "Colour", cbuf);
+        }
+        if (have_st && !S_ISDIR(st.st_mode)) {
+            uint64_t bytes = (uint64_t)st.st_size;
+            char human[48], exact[64], sz[160];
+            ui_format_size(bytes, human, sizeof human);
+            ui_format_bytes_exact(bytes, exact, sizeof exact);
+            snprintf(sz, sizeof sz, "%s (%s)", human, exact);
+            ui_preview_add_row(grid, row++, "Size", sz);
+        }
+        if (have_st) {
+            char modified[64] = "", accessed[64] = "";
+            struct tm tm;
+            if (localtime_r(&st.st_mtime, &tm))
+                strftime(modified, sizeof modified, "%Y-%m-%d %H:%M:%S", &tm);
+            if (localtime_r(&st.st_atime, &tm))
+                strftime(accessed, sizeof accessed, "%Y-%m-%d %H:%M:%S", &tm);
+            if (modified[0])
+                ui_preview_add_row(grid, row++, "Modified", modified);
+            if (accessed[0])
+                ui_preview_add_row(grid, row++, "Accessed", accessed);
+            char *loc = g_path_get_dirname(path);
+            if (loc) {
+                ui_preview_add_row(grid, row++, "Location", loc);
+                g_free(loc);
+            }
+        }
+    }
+    g_free(fmt_desc);
+    g_free(base);
+    gtk_widget_queue_draw(ui->preview_image);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(ui->preview_revealer), TRUE);
+}
+
+static void ui_build_preview(AtxUi *ui) {
+    GtkWidget *panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    ui->preview_panel = panel;
+    gtk_style_context_add_class(gtk_widget_get_style_context(panel),
+                                "atex-preview");
+    gtk_widget_set_size_request(panel, 360, -1);
+    gtk_widget_set_hexpand(panel, TRUE);
+    gtk_widget_set_vexpand(panel, TRUE);
+
+    GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hdr),
+                                "atex-preview-header");
+    ui->preview_title = gtk_label_new("Preview");
+    gtk_label_set_xalign(GTK_LABEL(ui->preview_title), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(ui->preview_title), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(ui->preview_title, TRUE);
+    gtk_box_pack_start(GTK_BOX(hdr), ui->preview_title, TRUE, TRUE, 0);
+    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic",
+                                                     GTK_ICON_SIZE_MENU);
+    gtk_button_set_relief(GTK_BUTTON(close), GTK_RELIEF_NONE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(close),
+                                "atex-preview-close");
+    gtk_widget_set_tooltip_text(close, "Close preview (Esc)");
+    g_signal_connect(close, "clicked", G_CALLBACK(ui_preview_close_clicked),
+                     ui);
+    gtk_box_pack_end(GTK_BOX(hdr), close, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(panel), hdr, FALSE, FALSE, 0);
+
+    ui->preview_image = gtk_drawing_area_new();
+    gtk_widget_set_size_request(ui->preview_image, 340, 270);
+    gtk_widget_set_hexpand(ui->preview_image, TRUE);
+    gtk_widget_add_events(ui->preview_image,
+                          GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
+                              GDK_POINTER_MOTION_MASK |
+                              GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(ui->preview_image, "draw", G_CALLBACK(ui_preview_draw),
+                     ui);
+    g_signal_connect(ui->preview_image, "enter-notify-event",
+                     G_CALLBACK(ui_preview_enter), ui);
+    g_signal_connect(ui->preview_image, "leave-notify-event",
+                     G_CALLBACK(ui_preview_leave), ui);
+    g_signal_connect(ui->preview_image, "motion-notify-event",
+                     G_CALLBACK(ui_preview_motion), ui);
+    g_signal_connect(ui->preview_image, "button-press-event",
+                     G_CALLBACK(ui_preview_button), ui);
+    gtk_box_pack_start(GTK_BOX(panel), ui->preview_image, FALSE, FALSE, 0);
+
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sep),
+                                "atex-preview-sep");
+    gtk_box_pack_start(GTK_BOX(panel), sep, FALSE, FALSE, 0);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(scroll),
+                                "atex-preview-meta");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    GtkWidget *vp = gtk_viewport_new(NULL, NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(vp),
+                                "atex-preview-meta");
+    GtkWidget *grid = gtk_grid_new();
+    ui->preview_meta_grid = grid;
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 14);
+    gtk_container_add(GTK_CONTAINER(vp), grid);
+    gtk_container_add(GTK_CONTAINER(scroll), vp);
+    gtk_box_pack_start(GTK_BOX(panel), scroll, TRUE, TRUE, 0);
+    gtk_widget_show_all(panel);
+
+    GtkWidget *revealer = gtk_revealer_new();
+    ui->preview_revealer = revealer;
+    gtk_revealer_set_transition_type(GTK_REVEALER(revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(revealer), 220);
+    gtk_widget_set_halign(revealer, GTK_ALIGN_END);
+    gtk_widget_set_valign(revealer, GTK_ALIGN_FILL);
+    gtk_container_add(GTK_CONTAINER(revealer), panel);
+    gtk_widget_set_no_show_all(revealer, TRUE);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(revealer), FALSE);
+    gtk_widget_show(revealer);
+}
+
 /* ---------------- selection / activation ---------------- */
 
 static void ui_activate_path(AtxUi *ui, const char *path) {
     struct stat st;
     if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         ui_navigate_at(ui, path);
+        return;
+    }
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        atx_entry_is_image_name(path)) {
+        ui_preview_open(ui, path);
         return;
     }
     GError *gerr = NULL;
@@ -2395,6 +2993,11 @@ static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
     (void)widget;
     AtxUi *ui = data;
     if (atx_file_view_is_renaming(ATX_FILE_VIEW(ui->view))) return FALSE;
+    if (ev->keyval == GDK_KEY_Escape && ui->preview_revealer &&
+        gtk_revealer_get_reveal_child(GTK_REVEALER(ui->preview_revealer))) {
+        ui_preview_close(ui);
+        return TRUE;
+    }
     bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
     if (ctrl && (ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_L)) {
@@ -4980,7 +5583,20 @@ static void ui_reload_css(const AtxUi *ui) {
         "combobox window.popup, window.popup, .popup-menu { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; }\n"
         "combobox window.popup menuitem, window.popup menuitem { padding: 6px 10px; color: @atex_text_color; }\n"
         "tooltip, tooltip.background { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 6px; }\n"
-        "tooltip label, tooltip * { color: @atex_text_color; }\n",
+        "tooltip label, tooltip * { color: @atex_text_color; }\n"
+        ".atex-preview { background-color: @atex_surface_color; color: @atex_text_color; border-left: 1px solid alpha(@atex_border_color, 0.85); box-shadow: -6px 0 18px alpha(@atex_text_color, 0.16); }\n"
+        ".atex-preview-header { padding: 7px 8px 7px 14px; background-color: @atex_tab_color; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.45); }\n"
+        ".atex-preview-header label { font-weight: bold; color: @atex_text_color; }\n"
+        ".atex-preview-header button { padding: 3px; min-width: 22px; min-height: 22px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; border-radius: 5px; }\n"
+        ".atex-preview-header button:hover { background-color: @atex_hover_color; }\n"
+        ".atex-preview-sep { background-color: alpha(@atex_border_color, 0.80); background-image: none; min-height: 1px; margin: 0; }\n"
+        ".atex-preview-meta, .atex-preview-meta viewport { background-color: @atex_surface_color; color: @atex_text_color; }\n"
+        ".atex-preview-key { color: @atex_text_dim_color; }\n"
+        ".atex-preview-val { color: @atex_text_color; }\n"
+        "window.atex-fullscreen, window.atex-fullscreen.background { background-color: #000000; }\n"
+        ".atex-fullscreen-exit { padding: 6px 12px; background-image: none; background-color: alpha(#000000, 0.65); color: #ffffff; border: 1px solid alpha(#ffffff, 0.35); border-radius: 8px; box-shadow: none; text-shadow: none; }\n"
+        ".atex-fullscreen-exit:hover { background-color: alpha(#ffffff, 0.22); }\n"
+        ".atex-fullscreen-exit label { color: #ffffff; }\n",
         bar_bg, bar_bg, bar_bg);
     if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
         g_string_append(
@@ -5386,7 +6002,13 @@ static void ui_build_window(AtxUi *ui) {
     gtk_paned_set_position(GTK_PANED(paned), 214);
     ui->paned = paned;
     ui_apply_sidebar_width(ui);
-    gtk_box_pack_start(GTK_BOX(vbox), paned, TRUE, TRUE, 0);
+    GtkWidget *content_overlay = gtk_overlay_new();
+    ui->content_overlay = content_overlay;
+    gtk_widget_set_vexpand(content_overlay, TRUE);
+    gtk_container_add(GTK_CONTAINER(content_overlay), paned);
+    ui_build_preview(ui);
+    gtk_overlay_add_overlay(GTK_OVERLAY(content_overlay), ui->preview_revealer);
+    gtk_box_pack_start(GTK_BOX(vbox), content_overlay, TRUE, TRUE, 0);
 
     /* Status bar */
     GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -5422,6 +6044,15 @@ static void ui_cleanup(AtxUi *ui) {
     ui->destroying = true;
     ui_watch_stop(ui);
     ui_clear_clipboard(ui);
+    if (ui->preview_fullscreen) {
+        GtkWidget *fw = ui->preview_fullscreen;
+        ui->preview_fullscreen = NULL;
+        gtk_widget_destroy(fw);
+    }
+    g_clear_pointer(&ui->preview_pixbuf, g_object_unref);
+    g_clear_pointer(&ui->preview_path, g_free);
+    g_clear_pointer(&ui->preview_error, g_free);
+    g_clear_object(&ui->preview_hand_cursor);
     g_clear_pointer(&ui->ctx_target, g_free);
     atx_pin_free(&ui->pins);
     atx_fav_free(&ui->fav);
