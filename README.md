@@ -25,7 +25,8 @@ make install-all  # install CLI and desktop UI system-wide (PREFIX=/usr/local)
 
 `make install-all PREFIX=/usr` or `DESTDIR=/some/staging` works for packaged
 system installs. The desktop entry registers ATEX as a file manager for
-directories; `atex-ui` finds its icon from the installed `atex.svg`.
+directories; `atex-ui` finds its icon from the installed hicolor PNG sizes
+under `icons/` (16 to 512 px).
 
 ## Desktop UI (optional)
 

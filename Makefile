@@ -9,7 +9,8 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 APPDIR ?= $(DATADIR)/applications
-ICONDIR ?= $(DATADIR)/icons/hicolor/scalable/apps
+ICONROOT ?= $(DATADIR)/icons/hicolor
+ICONSIZES ?= 16 24 32 48 64 128 256 512
 
 VERSION := 0.1.0
 
@@ -189,10 +190,15 @@ install: atex
 	install -m 0755 atex "$(DESTDIR)$(BINDIR)/atex"
 
 install-ui: atex-ui
-	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(APPDIR)" "$(DESTDIR)$(ICONDIR)"
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(APPDIR)"
 	install -m 0755 atex-ui "$(DESTDIR)$(BINDIR)/atex-ui"
 	install -m 0644 atex-ui.desktop "$(DESTDIR)$(APPDIR)/atex-ui.desktop"
-	install -m 0644 atex.svg "$(DESTDIR)$(ICONDIR)/atex.svg"
+	@for s in $(ICONSIZES); do \
+	  install -d "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps"; \
+	  install -m 0644 "icons/$${s}x$${s}/apps/atex.png" \
+	    "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps/atex.png"; \
+	done
+	@rm -f "$(DESTDIR)$(ICONROOT)/scalable/apps/atex.svg"
 	@if [ -z "$(DESTDIR)" ]; then \
 	  if command -v update-desktop-database >/dev/null 2>&1; then \
 	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
@@ -206,7 +212,11 @@ install-all: install install-ui
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/atex" "$(DESTDIR)$(BINDIR)/atex-ui" \
-	      "$(DESTDIR)$(APPDIR)/atex-ui.desktop" "$(DESTDIR)$(ICONDIR)/atex.svg"
+	      "$(DESTDIR)$(APPDIR)/atex-ui.desktop" \
+	      "$(DESTDIR)$(ICONROOT)/scalable/apps/atex.svg"
+	@for s in $(ICONSIZES); do \
+	  rm -f "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps/atex.png"; \
+	done
 
 clean:
 	rm -f atex atex-ui tests/run_tests tests/run_fs_tests tests/run_model_tests tests/run_ops_tests tests/run_watch_tests tests/run_query_tests tests/run_status_tests tests/run_m7_tests tests/run_fallback_tests tests/bench_scan tests/bench_copy tests/bench_copy_fallback $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_WATCH) $(OBJ_QUERY) $(OBJ_STATUS) $(OBJ_CLI) $(OBJ_UI) $(OBJ_TESTS) $(OBJ_FALLBACK) $(DEPS)
