@@ -31,6 +31,7 @@ atex cp [-r] [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST
 atex mv [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST
 atex rm [-r] [--trash] PATH...
 atex preflight [-r] [--follow-symlinks] SRC... DST
+atex watch [--once] [--coalesce=MS] [--timeout=MS] [PATH]
 ```
 
 The core provides error handling, lexical path helpers, XDG/ATLAS directory
@@ -60,6 +61,7 @@ probes, JSON-safe string escaping, and a read-only filesystem layer:
 | `copy_file_range` | Kernel-side copy, 1 MiB chunks | Buffered `pread`/`pwrite` loop on `ENOSYS`/`EXDEV`/`EINVAL`/`EOPNOTSUPP` |
 | `SEEK_DATA`/`SEEK_HOLE` | Sparse-aware buffered copy | Plain sequential buffered copy |
 | `renameat2(RENAME_NOREPLACE)` | Conflict-safe installs and trash names | `lstat` check + `rename` |
+| Linux inotify, nonblocking + close-on-exec | On-demand `atex watch`/UI refresh signal | Manual/focus refresh with a clear "watch unavailable" reason; no polling loop |
 
 Copy and move use temp files/directories next to the target plus atomic
 `rename`; cross-filesystem moves copy durably, then delete the source only
@@ -101,6 +103,27 @@ copy ~97 ms on btrfs (~34 ms on tmpfs), faster than `cp -a`. On the same
 - Cancellation checks run between chunks and entries; canceled operations
   remove their partial temp files and never leave a partial destination.
 
+### On-demand watch
+
+- `atex watch [--once] [--coalesce=MS] [--timeout=MS] [PATH]` watches one
+  directory non-recursively while the command runs and prints one
+  `refresh PATH changes=... overflow=... stale=...` line per coalesced burst.
+  `--once` exits after the first refresh, `--timeout=MS` bounds the session,
+  and SIGINT/SIGTERM shut down cleanly with exit code 0.
+- The watcher owns one `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)` fd and one
+  watch descriptor, created on open and closed on exit. Idle CPU is zero:
+  callers block in `poll()` with timeout `-1` when no events are pending, and
+  a short idle debounce (default 80 ms, capped at 500 ms under continuous
+  events) exists only while events are pending. There is no daemon, thread,
+  timer object, or polling loop.
+- Events are coalesced into create/delete/modify/attrib/move categories.
+  Queue overflow is reported as `overflow=1`; removed/moved/ignored watches
+  set a sticky `stale=1` "may be stale" hint and fall back to manual refresh.
+- If inotify is missing, disabled by old kernels, or refused by watch limits,
+  open still succeeds in fallback mode (`atex watch` reports the reason and
+  exits 0 instead of refusing to run). Invalid or missing target paths are
+  still normal runtime errors (exit 1).
+
 The navigation model provides places (Home, XDG user dirs from
 `user-dirs.dirs`, root, Trash, GTK bookmarks with percent-decoding, and local
 mounts from `/proc/self/mounts`), bounded back/forward history, Up, and
@@ -110,7 +133,7 @@ they never make startup fail.
 CLI exit codes: `0` success, `1` runtime/filesystem error, `2` usage error.
 Errors include the failing path and reason, never a crash.
 
-inotify watching, optional `atfind` search integration, `status.json`, and the
+optional `atfind` search integration, `status.json`, core hardening, and the
 GTK UI follow in later milestones.
 
 ## Rules

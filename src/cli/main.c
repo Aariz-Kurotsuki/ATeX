@@ -7,10 +7,13 @@
 #include "fs/scan.h"
 #include "model/places.h"
 #include "ops/ops.h"
+#include "watch/watch.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +40,8 @@ static void print_usage(FILE *out) {
         "  rm [-r] [--trash] PATH...     delete permanently, or move to trash\n"
         "  preflight [-r] [--follow-symlinks] SRC... DST\n"
         "                                report conflicts, bytes, free space\n"
+        "  watch [--once] [--coalesce=MS] [--timeout=MS] [PATH]\n"
+        "                                print coalesced directory refreshes\n"
         "  --caps                        show detected kernel/filesystem capabilities\n"
         "  -h, --help                    show this help\n"
         "  -V, --version                 show version\n"
@@ -44,6 +49,151 @@ static void print_usage(FILE *out) {
         "Conflict policies: fail (default), skip, replace, keep-both, merge.\n"
         "Exit codes: 0 success, 1 runtime error, 2 usage error.\n",
         ATX_VERSION);
+}
+
+static int report_error(const AtxError *err);
+
+static volatile sig_atomic_t watch_stop = 0;
+
+static void watch_signal_handler(int sig) {
+    (void)sig;
+    watch_stop = 1;
+}
+
+static int64_t cli_now_ms(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+#endif
+    return (int64_t)time(NULL) * 1000;
+}
+
+static int parse_ms(const char *v, long min, long max, long *out) {
+    if (!v || !v[0]) return -1;
+    errno = 0;
+    char *end = NULL;
+    long x = strtol(v, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || x < min || x > max) return -1;
+    *out = x;
+    return 0;
+}
+
+static int cmd_watch(int argc, char **argv) {
+    bool once = false, end_opts = false, have_path = false, have_timeout = false;
+    const char *path = ".";
+    long coalesce = 0, timeout_ms = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && strcmp(arg, "--once") == 0) {
+            once = true;
+        } else if (!end_opts && strncmp(arg, "--coalesce=", 11) == 0) {
+            if (parse_ms(arg + 11, 1, 60000, &coalesce) != 0) {
+                fprintf(stderr, "atex: invalid coalesce interval: %s\n",
+                        arg + 11);
+                return 2;
+            }
+        } else if (!end_opts && strncmp(arg, "--timeout=", 10) == 0) {
+            if (parse_ms(arg + 10, 0, 86400000, &timeout_ms) != 0) {
+                fprintf(stderr, "atex: invalid timeout: %s\n", arg + 10);
+                return 2;
+            }
+            have_timeout = true;
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "atex: unknown option: %s\n", arg);
+            return 2;
+        } else if (!have_path) {
+            path = arg;
+            have_path = true;
+        } else {
+            fprintf(stderr, "atex: watch accepts one path\n");
+            return 2;
+        }
+    }
+
+    AtxWatchOptions wopts;
+    atx_watch_options_init(&wopts);
+    if (coalesce > 0) wopts.coalesce_ms = (int)coalesce;
+    AtxWatch w;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_watch_open(&w, path, &wopts, &err) != 0) {
+        report_error(&err);
+        return 1;
+    }
+    if (!atx_watch_is_available(&w)) {
+        fprintf(stderr, "atex: watch unavailable: %s; refresh manually\n",
+                atx_watch_fallback_reason(&w));
+        atx_watch_close(&w);
+        return 0;
+    }
+
+    struct sigaction sa, old_int, old_term;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = watch_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    bool have_int = sigaction(SIGINT, &sa, &old_int) == 0;
+    bool have_term = sigaction(SIGTERM, &sa, &old_term) == 0;
+
+    watch_stop = 0;
+    int64_t start_ms = cli_now_ms();
+    int status = 0;
+    for (;;) {
+        if (watch_stop) break;
+        int tmo = atx_watch_poll_timeout_ms(&w);
+        if (have_timeout) {
+            int64_t elapsed = cli_now_ms() - start_ms;
+            int64_t rem = (int64_t)timeout_ms - elapsed;
+            if (rem <= 0) break;
+            if (rem > 2147483647LL) rem = 2147483647LL;
+            if (tmo < 0 || rem < (int64_t)tmo) tmo = (int)rem;
+        }
+        struct pollfd pfd;
+        pfd.fd = atx_watch_fd(&w);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, tmo);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "atex: watch poll: %s\n", strerror(errno));
+            status = 1;
+            break;
+        }
+        if (pr == 0) {
+            AtxWatchEvent ev;
+            if (atx_watch_take_refresh(&w, &ev)) {
+                char changes[128];
+                atx_watch_changes_name(ev.changes, changes, sizeof changes);
+                printf("refresh %s changes=%s overflow=%d stale=%d\n",
+                       w.path, changes, ev.overflow ? 1 : 0,
+                       ev.stale ? 1 : 0);
+                fflush(stdout);
+                if (once || ev.stale) break;
+            }
+            continue;
+        }
+        if (pfd.revents & POLLNVAL) {
+            fprintf(stderr, "atex: watch descriptor became invalid\n");
+            status = 1;
+            break;
+        }
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            AtxError rerr;
+            atx_error_clear(&rerr);
+            if (atx_watch_read(&w, &rerr) < 0) {
+                report_error(&rerr);
+                status = 1;
+                break;
+            }
+        }
+    }
+    if (have_int) sigaction(SIGINT, &old_int, NULL);
+    if (have_term) sigaction(SIGTERM, &old_term, NULL);
+    atx_watch_close(&w);
+    return status;
 }
 
 static int cmd_caps(void) {
@@ -726,6 +876,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "mv") == 0) return cmd_mv(argc - 2, argv + 2);
     if (strcmp(cmd, "rm") == 0) return cmd_rm(argc - 2, argv + 2);
     if (strcmp(cmd, "preflight") == 0) return cmd_preflight(argc - 2, argv + 2);
+    if (strcmp(cmd, "watch") == 0) return cmd_watch(argc - 2, argv + 2);
     fprintf(stderr, "atex: unknown command: %s\n", cmd);
     fprintf(stderr, "Try 'atex --help'.\n");
     return 2;
