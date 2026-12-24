@@ -121,9 +121,9 @@ Shared behavior:
   | Trash, .Trash | `user-trash` |
   | Bookmarks | `user-bookmarks` |
 
-  The matching `-symbolic` variants are used in the sidebar, Quick access,
-  Favorites, Recent and window title where available. Other folders keep the
-  standard folder icon.
+  Sidebar rows, section headers, tabs and the window title use colourful
+  Adwaita theme icons where available, falling back to the matching
+  `-symbolic` variants. Other folders keep the standard folder icon.
 
 - **Selection and activation** — click selects, `Ctrl+click` toggles,
   `Shift+click` extends a range, clicking empty space clears the selection,
@@ -183,10 +183,11 @@ Sidebar interactions:
 Selecting Home in **Main Menu** opens the Quick access view, always in Grid
 mode:
 
-- **Pinned tiles** — a horizontal section of pinned folders with a pin button
-  and, when set, the description as a subtitle. Defaults are Desktop,
+- **Pinned tiles** — a horizontal section of pinned folders with the
+  description as a subtitle (when set) and a rose-tinted pin chip underneath
+  it (under the name when no description is set). Defaults are Desktop,
   Downloads, Documents, Pictures, Music and Videos, added on first run when
-  those folders exist. Clicking a tile's pin button unpins it; right-click a
+  those folders exist. Clicking a tile's pin chip unpins it; right-click a
   home folder or a sidebar entry for `Pin/Unpin from Quick access`. Pins live
   in `$XDG_DATA_HOME/atex/pins.tsv` (limit 256 KiB, at most 256 pins).
 - **Favorites** — a collapsible section listing files and folders marked with
@@ -321,9 +322,8 @@ saved when the dialog closes, and a save failure shows a warning.
 ### Folder icons tab
 
 Lists the dedicated folder names and aliases from the table above and explains
-that matching names use their symbolic icon in the sidebar, tabs/title and
-Quick access, and the colourful icon in the file view with a Cairo fallback
-otherwise.
+that matching names use colourful theme icons in the file view, sidebar, tabs
+and Quick access (falling back to symbolic variants, then to Cairo glyphs).
 
 ## File operations
 

@@ -80,7 +80,8 @@ stderr with elapsed timestamps and nothing is logged when the flag is absent.
   `$XDG_DATA_HOME/atex/sidebar.tsv`; More > Reset Sidebar restores defaults.
 - **Quick access (Home)** — fixed Grid view with pinned folder tiles (Desktop,
   Downloads, Documents, Pictures, Music, Videos by default) showing optional
-  descriptions, plus collapsible Favorites and Recent sections. Pins, favorites,
+  descriptions and a pin chip under each description (or name), plus
+  collapsible Favorites and Recent sections. Pins, favorites,
   recent files and descriptions live in `$XDG_DATA_HOME/atex/` (`pins.tsv`,
   `favorites.tsv`, `recent.tsv`, `descriptions.tsv`).
 - **File view** — virtualised Cairo Details, List and Grid modes; adaptive

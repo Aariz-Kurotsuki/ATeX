@@ -17,8 +17,9 @@ Toggle the panel from any of:
 
 The current `terminal` setting persists to `atex.conf`. If `terminal=true` in
 the config at startup and libvterm is available, the panel opens; in builds
-without libvterm the config is reset to `false`. The panel slides up with a
-140 ms animation and has a minimum height of 230 px.
+without libvterm the config is reset to `false`. The panel slides up when
+shown and slides down when hidden with a 140 ms animation, keeps a minimum
+height of 230 px, and collapses to leave no reserved space when closed.
 
 The shell is spawned lazily when the panel is first shown, and it starts in the
 folder currently open (falling back to the home folder). Hiding the panel,
@@ -71,9 +72,10 @@ If the spawn fails, the status bar reports `Could not start terminal`.
 | Double-click | Select a word. |
 | Right-click | Menu: Copy, Paste, Clear Scrollback, Restart Shell. |
 
-`Ctrl+Shift+T` is handled by the main window to toggle the panel. Unmodified
-keys (including `Ctrl+C`, `Ctrl+D`, `Tab`, arrows and so on) are sent to the
-shell.
+`Ctrl+Shift+T` is handled by the main window to toggle the panel. When the
+terminal has focus, input is routed to it before the main window's file-view
+shortcuts, so unmodified keys (including `Ctrl+C`, `Ctrl+D`, `Tab`, arrows and
+Delete) and paste reach the shell instead of the file view.
 
 ## Builds without libvterm
 

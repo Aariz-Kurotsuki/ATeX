@@ -259,6 +259,8 @@ static int qa_tile_h(const AtxFileView *v) {
     int h = qa_icon(v) + 24;
     if (v && v->density == ATX_DENSITY_COMPACT) h = qa_icon(v) + 18;
     else if (v && v->density == ATX_DENSITY_COMFORTABLE) h = qa_icon(v) + 32;
+    /* Keep room for the name, optional description and the pin chip. */
+    if (h < 62) h = 62;
     return h;
 }
 
@@ -789,32 +791,64 @@ static void draw_icon(AtxFileView *v, cairo_t *cr, AtxEntryKind kind,
     }
 }
 
-/* Small pushpin glyph (thumbtack) for pinned quick-access folders. */
+/* Redrawn pushpin glyph for pinned quick-access folders: rounded cap, flared
+ * body, needle and a soft highlight so it reads as a real pin, not a wedge. */
 static void draw_pin(cairo_t *cr, double x, double y, double size,
                      const GdkRGBA *color) {
     double s = size;
     cairo_save(cr);
     cairo_translate(cr, x + s / 2.0, y + s / 2.0);
-    cairo_rotate(cr, M_PI / 4.0);
+    cairo_rotate(cr, -M_PI / 5.5);
     set_source_rgba(cr, color);
     /* needle */
-    cairo_set_line_width(cr, s * 0.13);
+    cairo_set_line_width(cr, s * 0.11);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_move_to(cr, 0, s * 0.10);
+    cairo_move_to(cr, 0, s * 0.12);
     cairo_line_to(cr, 0, s * 0.64);
     cairo_stroke(cr);
+    /* neck */
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
-    /* tapered body */
-    cairo_move_to(cr, -s * 0.25, -s * 0.30);
-    cairo_line_to(cr, s * 0.25, -s * 0.30);
-    cairo_line_to(cr, s * 0.15, s * 0.12);
-    cairo_line_to(cr, -s * 0.15, s * 0.12);
+    cairo_rectangle(cr, -s * 0.10, -s * 0.24, s * 0.20, s * 0.12);
+    cairo_fill(cr);
+    /* flared body */
+    cairo_move_to(cr, -s * 0.20, -s * 0.16);
+    cairo_line_to(cr, s * 0.20, -s * 0.16);
+    cairo_curve_to(cr, s * 0.20, s * 0.02, s * 0.12, s * 0.05,
+                   s * 0.09, s * 0.16);
+    cairo_line_to(cr, -s * 0.09, s * 0.16);
+    cairo_curve_to(cr, -s * 0.12, s * 0.05, -s * 0.20, s * 0.02,
+                   -s * 0.20, -s * 0.16);
     cairo_close_path(cr);
     cairo_fill(cr);
-    /* top cap */
-    rounded_rect(cr, -s * 0.42, -s * 0.50, s * 0.84, s * 0.22, s * 0.07);
+    /* rounded head cap */
+    rounded_rect(cr, -s * 0.36, -s * 0.40, s * 0.72, s * 0.21, s * 0.09);
     cairo_fill(cr);
+    /* highlight on the cap */
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.38);
+    cairo_set_line_width(cr, s * 0.055);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, -s * 0.24, -s * 0.33);
+    cairo_line_to(cr, s * 0.04, -s * 0.33);
+    cairo_stroke(cr);
     cairo_restore(cr);
+}
+
+/* Shared geometry for the pin chip under a tile's name/description. */
+#define VIEW_PIN_CHIP_W 34
+#define VIEW_PIN_CHIP_H 20
+
+static void view_pin_chip_rect(const AtxFileView *v, int cx, int cy, int tw,
+                               int th, bool has_desc, int *chip_x,
+                               int *chip_y) {
+    (void)tw;
+    int icon = qa_icon(v);
+    int tx = cx + 14 + icon + 12;
+    int name_h = 18;
+    int desc_h = has_desc ? 17 : 0;
+    int block_h = name_h + desc_h + 4 + VIEW_PIN_CHIP_H;
+    int top = cy + (th - block_h) / 2;
+    *chip_x = tx;
+    *chip_y = top + name_h + desc_h + 4;
 }
 
 static void view_draw_hover_rect(AtxFileView *v, cairo_t *cr, int x, int y,
@@ -1329,7 +1363,6 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
         long last_row = (long)ceil((clip_y2 - hh) / th);
         if (first_row < 0) first_row = 0;
         const int pad = 14;
-        const int pin_space = 26;
         for (long r = first_row; r <= last_row; r++) {
             for (int c = 0; c < cols; c++) {
                 size_t vi = (size_t)r * (size_t)cols + (size_t)c;
@@ -1352,11 +1385,11 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 draw_icon(v, cr, e->kind, entry_icon_name(e), ix,
                           cy + (th - icon) / 2, icon);
                 int tx = ix + icon + 12;
-                int text_w = tw - (tx - cx) - pad - pin_space;
+                int text_w = tw - (tx - cx) - pad;
                 if (text_w < 40) text_w = 40;
                 const char *desc = view_desc_for(v, e->name);
                 bool has_desc = desc && desc[0];
-                int block_h = has_desc ? 32 : 18;
+                int block_h = 18 + (has_desc ? 17 : 0) + 4 + VIEW_PIN_CHIP_H;
                 int ty = cy + (th - block_h) / 2;
                 char *nm = safe_utf8(e->name);
                 draw_text(v, cr, nm, tx, ty, text_w, &fg, false);
@@ -1369,14 +1402,33 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                                     false);
                     g_free(dtext);
                 }
-                /* Pin button on the right edge. Filled accent on hover;
-                 * clicking unpins the folder from Quick access. */
-                GdkRGBA pc;
-                if (sel) pc = sel_fg;
-                else if ((long)vi == v->hover_idx) pc = sel_bg;
-                else pc = text;
-                pc.alpha = sel ? 0.85 : ((long)vi == v->hover_idx ? 0.90 : 0.55);
-                draw_pin(cr, cx + tw - pad - 14, cy + (th - 14) / 2, 14.0, &pc);
+                /* Coloured pin chip under the description (or name). Clicking
+                 * it unpins the folder from Quick access. */
+                bool hov = (long)vi == v->hover_idx;
+                GdkRGBA pin_col;
+                if (sel) {
+                    pin_col = sel_fg;
+                } else if (hov) {
+                    pin_col = sel_bg;
+                } else {
+                    pin_col.red = 0.85;
+                    pin_col.green = 0.33;
+                    pin_col.blue = 0.45;
+                    pin_col.alpha = 1.0;
+                }
+                int chip_x, chip_y;
+                view_pin_chip_rect(v, cx, cy, tw, th, has_desc, &chip_x,
+                                   &chip_y);
+                GdkRGBA chip = pin_col;
+                chip.alpha = sel ? 0.16 : (hov ? 0.22 : 0.13);
+                rounded_rect(cr, chip_x, chip_y, VIEW_PIN_CHIP_W,
+                             VIEW_PIN_CHIP_H, VIEW_PIN_CHIP_H / 2.0);
+                set_source_rgba(cr, &chip);
+                cairo_fill(cr);
+                pin_col.alpha = sel ? 0.95 : 1.0;
+                draw_pin(cr, chip_x + (VIEW_PIN_CHIP_W - 15) / 2.0,
+                         chip_y + (VIEW_PIN_CHIP_H - 15) / 2.0, 15.0,
+                         &pin_col);
             }
         }
         view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
@@ -1701,9 +1753,12 @@ static bool view_pin_hit(AtxFileView *v, size_t vis_idx, double x, double y,
     int th = qa_tile_h(v);
     int cx = col * tw;
     int cy = qa_header_h(v) + row * th;
-    int px = cx + tw - 14 - 14;
-    int py = cy + (th - 14) / 2;
-    return x >= px - 8 && x <= px + 22 && y >= py - 8 && y <= py + 22;
+    const AtxEntry *e = &v->listing.entries[v->visible[vis_idx]];
+    const char *desc = view_desc_for(v, e->name);
+    int chip_x, chip_y;
+    view_pin_chip_rect(v, cx, cy, tw, th, desc && desc[0], &chip_x, &chip_y);
+    return x >= chip_x - 5 && x <= chip_x + VIEW_PIN_CHIP_W + 5 &&
+           y >= chip_y - 5 && y <= chip_y + VIEW_PIN_CHIP_H + 5;
 }
 
 static gboolean view_button_press(GtkWidget *widget, GdkEventButton *ev,

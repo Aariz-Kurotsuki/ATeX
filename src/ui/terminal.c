@@ -980,14 +980,11 @@ static void term_copy_selection(AtxTerminal *t) {
     g_free(text);
 }
 
-static void term_paste(AtxTerminal *t) {
-    if (!t || t->closing || t->exited) return;
-    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-    if (!cb) return;
-    char *text = gtk_clipboard_wait_for_text(cb);
-    if (!text || !text[0]) {
-        g_free(text);
-        return;
+static void term_paste_text(AtxTerminal *t, const char *text) {
+    if (!t || t->closing || t->exited || !t->vt || !text || !text[0]) return;
+    if (t->scroll_offset > 0) {
+        t->scroll_offset = 0;
+        term_redraw(t);
     }
     vterm_keyboard_start_paste(t->vt);
     for (const char *p = text; *p;) {
@@ -1003,7 +1000,26 @@ static void term_paste(AtxTerminal *t) {
     vterm_keyboard_end_paste(t->vt);
     vterm_screen_flush_damage(t->screen);
     term_redraw(t);
-    g_free(text);
+}
+
+static void term_paste_clipboard_cb(GtkClipboard *clipboard, const char *text,
+                                    gpointer data) {
+    (void)clipboard;
+    GtkWidget *widget = data;
+    if (widget) {
+        AtxTerminal *t = g_object_get_data(G_OBJECT(widget), "atx-term");
+        if (t) term_paste_text(t, text);
+        g_object_unref(widget);
+    }
+}
+
+static void term_paste(AtxTerminal *t) {
+    if (!t || t->closing || t->exited || !t->widget) return;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (!cb) return;
+    /* Async so the key handler never blocks on the selection owner. */
+    gtk_clipboard_request_text(cb, term_paste_clipboard_cb,
+                               g_object_ref(t->widget));
 }
 
 static void term_cell_from_event(AtxTerminal *t, double x, double y, long *row,

@@ -78,6 +78,7 @@ typedef struct {
     GtkWidget *preview_fullscreen;
     GtkWidget *preview_fs_area;
     GdkPixbuf *preview_pixbuf;
+    GHashTable *theme_icons; /* colour icon pixbufs keyed by "size:name" */
     GdkCursor *preview_hand_cursor;
     char *preview_path;
     char *preview_error;
@@ -104,6 +105,7 @@ typedef struct {
     GtkWidget *term_holder;
     GtkWidget *term_widget;
     GtkWidget *term_path;
+    guint term_hide_idle;
     GtkWidget *term_btn;
     GtkWidget *term_item;
     GtkWidget *settings_terminal_check;
@@ -313,6 +315,29 @@ static void ui_terminal_destroy(AtxUi *ui) {
     }
 }
 
+static gboolean ui_terminal_hide_idle(gpointer data) {
+    AtxUi *ui = data;
+    if (!ui) return G_SOURCE_REMOVE;
+    ui->term_hide_idle = 0;
+    if (ui->destroying || ui->cfg.terminal) return G_SOURCE_REMOVE;
+    ui_terminal_destroy(ui);
+    return G_SOURCE_REMOVE;
+}
+
+static void ui_terminal_revealed_changed(GObject *object, GParamSpec *pspec,
+                                         gpointer data) {
+    (void)pspec;
+    AtxUi *ui = data;
+    GtkRevealer *r = GTK_REVEALER(object);
+    if (!ui || ui->destroying) return;
+    if (gtk_revealer_get_child_revealed(r)) return;
+    if (ui->cfg.terminal) return; /* reopened mid-animation */
+    if (ui->term_hide_idle) return;
+    /* Let the slide-down finish, then tear down the shell and drop the
+     * revealer from layout so a hidden panel reserves no space. */
+    ui->term_hide_idle = g_idle_add(ui_terminal_hide_idle, ui);
+}
+
 static void ui_terminal_exited(AtxTerminal *term, int status, gpointer data) {
     (void)term;
     AtxUi *ui = data;
@@ -374,6 +399,10 @@ static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
             atx_terminal_apply_config(ui->terminal, &ui->cfg);
         }
         ui->cfg.terminal = true;
+        if (ui->term_hide_idle) {
+            g_source_remove(ui->term_hide_idle);
+            ui->term_hide_idle = 0;
+        }
         gtk_widget_set_visible(ui->term_revealer, TRUE);
         gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), TRUE);
         ui_terminal_update_path(ui);
@@ -389,9 +418,17 @@ static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
                     gtk_revealer_get_reveal_child(
                         GTK_REVEALER(ui->term_revealer)));
         if (was) atx_ui_debug("terminal: hiding panel");
-        ui_terminal_destroy(ui);
         ui->cfg.terminal = false;
         ui_terminal_sync_controls(ui);
+        if (ui->term_revealer &&
+            gtk_widget_get_visible(ui->term_revealer) && ui->terminal) {
+            /* Animate down first; child-revealed removes the terminal and
+             * hides the revealer once the slide finishes. */
+            gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer),
+                                          FALSE);
+        } else {
+            ui_terminal_destroy(ui);
+        }
         if (was && persist) ui_config_save_quiet(ui);
     }
 }
@@ -761,6 +798,83 @@ static const char *ui_folder_label(AtxUi *ui, const char *path) {
     return (base && base[1]) ? base + 1 : path;
 }
 
+/* Colour icons for sidebar and tab: load the non-symbolic Adwaita icon when
+ * available, falling back to the desktop theme and finally the symbolic name.
+ * Pixbufs are cached per (size, name) so sidebar rebuilds stay cheap. */
+static GdkPixbuf *ui_colour_icon_pixbuf(int pixel_size, const char *icon_name) {
+    if (!icon_name || !icon_name[0]) return NULL;
+    char *base = NULL;
+    if (g_str_has_suffix(icon_name, "-symbolic"))
+        base = g_strndup(icon_name, strlen(icon_name) - 9);
+    const char *full = base ? base : icon_name;
+    GdkPixbuf *pb = NULL;
+    GtkIconTheme *adw = gtk_icon_theme_new();
+    if (adw) {
+        gtk_icon_theme_set_custom_theme(adw, "Adwaita");
+        if (gtk_icon_theme_has_icon(adw, full)) {
+            GError *err = NULL;
+            pb = gtk_icon_theme_load_icon(adw, full, pixel_size,
+                                          GTK_ICON_LOOKUP_FORCE_SIZE, &err);
+            if (err) g_error_free(err);
+        }
+        g_object_unref(adw);
+    }
+    if (!pb) {
+        GtkIconTheme *theme = gtk_icon_theme_get_default();
+        if (theme && gtk_icon_theme_has_icon(theme, full)) {
+            GError *err = NULL;
+            pb = gtk_icon_theme_load_icon(theme, full, pixel_size,
+                                          GTK_ICON_LOOKUP_FORCE_SIZE, &err);
+            if (err) g_error_free(err);
+        }
+    }
+    if (!pb) {
+        GtkIconTheme *theme = gtk_icon_theme_get_default();
+        if (theme && gtk_icon_theme_has_icon(theme, icon_name)) {
+            GError *err = NULL;
+            pb = gtk_icon_theme_load_icon(theme, icon_name, pixel_size,
+                                          GTK_ICON_LOOKUP_FORCE_SIZE, &err);
+            if (err) g_error_free(err);
+        }
+    }
+    g_free(base);
+    return pb;
+}
+
+static GdkPixbuf *ui_theme_icon(AtxUi *ui, const char *icon_name, int px) {
+    if (!ui || !icon_name) return NULL;
+    if (!ui->theme_icons)
+        ui->theme_icons = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                 g_object_unref);
+    char key[192];
+    snprintf(key, sizeof key, "%d:%s", px, icon_name);
+    GdkPixbuf *pb = g_hash_table_lookup(ui->theme_icons, key);
+    if (pb) return pb;
+    pb = ui_colour_icon_pixbuf(px, icon_name);
+    if (pb) {
+        g_hash_table_insert(ui->theme_icons, g_strdup(key), pb);
+        return pb;
+    }
+    return NULL;
+}
+
+static GtkWidget *ui_icon_image(AtxUi *ui, const char *icon_name, int px) {
+    GdkPixbuf *pb = ui_theme_icon(ui, icon_name, px);
+    if (pb) return gtk_image_new_from_pixbuf(pb);
+    return gtk_image_new_from_icon_name(icon_name, GTK_ICON_SIZE_MENU);
+}
+
+static void ui_image_set_colour_icon(AtxUi *ui, GtkWidget *img,
+                                     const char *icon_name) {
+    if (!img) return;
+    GdkPixbuf *pb = ui_theme_icon(ui, icon_name, 16);
+    if (pb)
+        gtk_image_set_from_pixbuf(GTK_IMAGE(img), pb);
+    else
+        gtk_image_set_from_icon_name(GTK_IMAGE(img), icon_name,
+                                     GTK_ICON_SIZE_MENU);
+}
+
 static void ui_update_title(AtxUi *ui) {
     const char *label = ui_folder_label(ui, ui->nav.current);
     char title[600];
@@ -778,8 +892,7 @@ static void ui_update_title(AtxUi *ui) {
             icon = atx_folder_symbolic_icon_for_name(base);
         }
         if (!icon) icon = "folder-symbolic";
-        gtk_image_set_from_icon_name(GTK_IMAGE(ui->tab_icon), icon,
-                                     GTK_ICON_SIZE_MENU);
+        ui_image_set_colour_icon(ui, ui->tab_icon, icon);
     }
     if (ui->search_entry) {
         char ph[256];
@@ -4208,6 +4321,18 @@ static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
     }
     bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (ui->term_widget && gtk_widget_has_focus(ui->term_widget)) {
+        if (ctrl && shift && (ev->keyval == GDK_KEY_t ||
+                              ev->keyval == GDK_KEY_T) &&
+            !(ev->state & GDK_MOD1_MASK)) {
+            ui_terminal_set_visible(ui, !ui->cfg.terminal, ui->nav.current,
+                                    true);
+            return TRUE;
+        }
+        /* Let the terminal own copy/paste, Delete, Ctrl+C and other shell
+         * keys instead of triggering file-view shortcuts. */
+        return FALSE;
+    }
     if (ctrl && (ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_L)) {
         gtk_entry_set_text(GTK_ENTRY(ui->loc_entry),
                            ui->nav.current ? ui->nav.current : "");
@@ -4768,7 +4893,7 @@ static GtkWidget *ui_sidebar_add_row(AtxUi *ui, const char *label,
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 4);
     if (child) gtk_widget_set_margin_start(box, 18);
-    GtkWidget *img = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_MENU);
+    GtkWidget *img = ui_icon_image(ui, icon, 16);
     GtkWidget *lbl = gtk_label_new(label);
     gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
@@ -4823,9 +4948,7 @@ static GtkWidget *ui_sidebar_section_row(AtxUi *ui, const char *label,
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 4);
     gtk_widget_set_margin_top(box, 4);
-    GtkWidget *img = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_MENU);
-    gtk_style_context_add_class(gtk_widget_get_style_context(img),
-                                "dim-label");
+    GtkWidget *img = ui_icon_image(ui, icon, 16);
     GtkWidget *lbl = gtk_label_new(label);
     gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
@@ -6933,8 +7056,7 @@ static GtkWidget *ui_build_tabbar(AtxUi *ui) {
     ui->tab_btn = gtk_button_new();
     gtk_button_set_relief(GTK_BUTTON(ui->tab_btn), GTK_RELIEF_NONE);
     GtkWidget *tb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    ui->tab_icon = gtk_image_new_from_icon_name("user-home-symbolic",
-                                                GTK_ICON_SIZE_MENU);
+    ui->tab_icon = ui_icon_image(ui, "user-home-symbolic", 16);
     ui->tab_label = gtk_label_new("Home");
     gtk_box_pack_start(GTK_BOX(tb), ui->tab_icon, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tb), ui->tab_label, FALSE, FALSE, 0);
@@ -7327,11 +7449,16 @@ static void ui_build_window(AtxUi *ui) {
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
     gtk_revealer_set_transition_duration(GTK_REVEALER(ui->term_revealer), 140);
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), FALSE);
+    /* Explicitly opt out of vertical expansion: GtkRevealer otherwise
+     * inherits vexpand from its child and GtkBox centres the panel in the
+     * leftover space, leaving gaps above and below it. */
+    gtk_widget_set_vexpand(ui->term_revealer, FALSE);
+    g_signal_connect(ui->term_revealer, "notify::child-revealed",
+                     G_CALLBACK(ui_terminal_revealed_changed), ui);
     GtkWidget *term_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_style_context_add_class(gtk_widget_get_style_context(term_panel),
                                 "atex-terminal-panel");
     gtk_widget_set_size_request(term_panel, -1, 230);
-    gtk_widget_set_vexpand(term_panel, TRUE);
     GtkWidget *term_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(term_header),
                                 "atex-terminal-header");
@@ -7418,6 +7545,10 @@ static void ui_runtime_stop(AtxUi *ui) {
         g_source_remove(ui->status_idle);
         ui->status_idle = 0;
     }
+    if (ui->term_hide_idle) {
+        g_source_remove(ui->term_hide_idle);
+        ui->term_hide_idle = 0;
+    }
     ui_terminal_destroy(ui);
     if (ui->sb_idle) {
         g_source_remove(ui->sb_idle);
@@ -7481,6 +7612,7 @@ static void ui_cleanup(AtxUi *ui) {
     atx_recent_free(&ui->recent);
     atx_sidebar_free(&ui->sb_layout);
     atx_desc_free(&ui->desc);
+    if (ui->theme_icons) g_hash_table_destroy(ui->theme_icons);
     atx_places_free(&ui->places);
     atx_nav_free(&ui->nav);
     atx_dirs_free(&ui->dirs);
