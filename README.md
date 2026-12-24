@@ -72,17 +72,22 @@ idle timers; selecting an archive enables the Extract button with the same
 choices. "Open as Administrator" (sidebar/context/overflow menus) launches a new ATEX
 window for that directory through pkexec with explicit argument vectors. New
 file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
-and Properties shows name, location, type, size, modified time, permissions
-and full path. Extraction runs in process on zlib with validated entry paths
+and Properties shows name, location, file type, human-readable size with
+exact bytes, size on disk, modified time, permissions and full path (plus the
+item count for folders). Extraction runs in process on zlib with validated entry paths
 (no absolute paths, `..`, or symlink escapes), replaces files only after an
 overwrite confirmation, and rejects unsupported or malformed archives with a
-clear error. Grid is the default view: large icons with
-an optional short description under each name (also shown in the Details
-column). More > Settings opens a tabbed dialog with live preview and saves on
+clear error. Details and List share Explorer-style columns (Name, Date
+modified, Type and Size) with distinct file-type and folder icons, and show
+sizes adaptively in B, KB, MB, GB, TB and PB as the value crosses each 1024
+threshold. Grid is the default view: large icons with an optional short
+description under each name. More > Settings opens a tabbed dialog with live preview and saves on
 close: the Theme tab has System plus Light, Dark, Midnight, Nord, Forest and
-Rose presets, a Custom mode, eight color pickers covering window, content,
-sidebar, header/toolbar, text, accent/selection, selection text and borders
-(also applied to dialogs), and a Reset to system theme button; the Layout tab
+Rose presets, a Custom mode, sixteen color pickers covering window, content,
+sidebar, header/toolbar, text, accent/selection, selection text, borders,
+hover/highlight, selected item, secondary text, menus/popups, tab/title tab,
+status bar, scrollbar and field/button surfaces (also applied to dialogs),
+and a Reset to system theme button; the Layout tab
 adjusts grid icon size (48-128 px, default 88), row density
 (Compact/Normal/Comfortable), sidebar width (160-400 px, default 214),
 startup view (Details/List/Grid) and show-hidden, with Reset layout defaults;
@@ -93,7 +98,9 @@ individual tabs and the rest of the window stay solid. On a compositing window
 manager the bars become translucent and, when the compositor supports the
 `_KDE_NET_WM_BLUR_BEHIND_REGION` hint, the background behind those bars is
 blurred. Without a compositor the bars gracefully stay opaque. Everything
-persists in `$XDG_CONFIG_HOME/atex/atex.conf` (`theme`, `color_*`,
+persists in `$XDG_CONFIG_HOME/atex/atex.conf` (`theme`, all `color_*` keys
+including `color_hover`, `color_selection`, `color_text_dim`, `color_menu`,
+`color_tab`, `color_status`, `color_scrollbar`, `color_field`,
 `header_transparency`, `header_blur`, `density`, `sidebar_width`,
 `icon_size`, `view`, `show_hidden`). The Home/Main Menu Quick
 access view always stays on Grid and ignores layout changes. Home shows a reference-style Quick access section with only pinned

@@ -352,6 +352,41 @@ static void test_parallel_stats(const char *tmp) {
     (void)p;
 }
 
+static void test_entry_metadata(void) {
+    char buf[64];
+    atx_format_size(0, buf, sizeof buf);
+    CHECK_STR(buf, "0 B");
+    atx_format_size(999, buf, sizeof buf);
+    CHECK_STR(buf, "999 B");
+    atx_format_size(1024, buf, sizeof buf);
+    CHECK_STR(buf, "1.0 KB");
+    atx_format_size(1536, buf, sizeof buf);
+    CHECK_STR(buf, "1.5 KB");
+    atx_format_size((uint64_t)5 * 1024 * 1024, buf, sizeof buf);
+    CHECK_STR(buf, "5.0 MB");
+    atx_format_size((uint64_t)3 * 1024 * 1024 * 1024, buf, sizeof buf);
+    CHECK_STR(buf, "3.0 GB");
+    atx_format_size((uint64_t)1024 * 1024 * 1024 * 1024, buf, sizeof buf);
+    CHECK_STR(buf, "1.0 TB");
+
+    atx_entry_type_label("Photos", ATX_KIND_DIR, true, buf, sizeof buf);
+    CHECK_STR(buf, "File folder");
+    atx_entry_type_label("archive.tar.gz", ATX_KIND_FILE, true, buf,
+                         sizeof buf);
+    CHECK_STR(buf, "GZ archive");
+    atx_entry_type_label("shot.png", ATX_KIND_FILE, true, buf, sizeof buf);
+    CHECK_STR(buf, "PNG image");
+    atx_entry_type_label("code.rs", ATX_KIND_FILE, true, buf, sizeof buf);
+    CHECK_STR(buf, "RS file");
+    atx_entry_type_label("link", ATX_KIND_SYMLINK, true, buf, sizeof buf);
+    CHECK_STR(buf, "Symbolic link");
+    CHECK_STR(atx_entry_icon_name("a.zip", ATX_KIND_FILE, true),
+              "package-x-generic");
+    CHECK_STR(atx_entry_icon_name("a.png", ATX_KIND_FILE, true),
+              "image-x-generic");
+    CHECK_STR(atx_entry_icon_name("x", ATX_KIND_DIR, true), "folder");
+}
+
 int main(int argc, char **argv) {
     const char *base = argc > 1 ? argv[1] : NULL;
     char tmpl[] = "/tmp/atex-fs-test-XXXXXX";
@@ -371,6 +406,7 @@ int main(int argc, char **argv) {
     test_unknown_kind_fallback(tmp);
     test_symlinks_and_readlink(tmp);
     test_parallel_stats(tmp);
+    test_entry_metadata();
 
     if (!base) rm_tree(tmp);
     else free(tmp);

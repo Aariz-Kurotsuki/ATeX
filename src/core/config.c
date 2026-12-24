@@ -31,6 +31,14 @@ void atx_config_init(AtxConfig *cfg) {
     cfg->color_accent[0] = '\0';
     cfg->color_selection_text[0] = '\0';
     cfg->color_border[0] = '\0';
+    cfg->color_hover[0] = '\0';
+    cfg->color_selection[0] = '\0';
+    cfg->color_text_dim[0] = '\0';
+    cfg->color_menu[0] = '\0';
+    cfg->color_tab[0] = '\0';
+    cfg->color_status[0] = '\0';
+    cfg->color_scrollbar[0] = '\0';
+    cfg->color_field[0] = '\0';
     cfg->header_transparency = 0;
     cfg->header_blur = false;
     cfg->confirm_delete = true;
@@ -89,6 +97,14 @@ static void clear_theme_colors(AtxConfig *cfg) {
     cfg->color_accent[0] = '\0';
     cfg->color_selection_text[0] = '\0';
     cfg->color_border[0] = '\0';
+    cfg->color_hover[0] = '\0';
+    cfg->color_selection[0] = '\0';
+    cfg->color_text_dim[0] = '\0';
+    cfg->color_menu[0] = '\0';
+    cfg->color_tab[0] = '\0';
+    cfg->color_status[0] = '\0';
+    cfg->color_scrollbar[0] = '\0';
+    cfg->color_field[0] = '\0';
 }
 
 static void apply_preset_colors(AtxConfig *cfg, const AtxThemePreset *p) {
@@ -100,6 +116,14 @@ static void apply_preset_colors(AtxConfig *cfg, const AtxThemePreset *p) {
     set_color(cfg->color_accent, p->accent);
     set_color(cfg->color_selection_text, p->selection_text);
     set_color(cfg->color_border, p->border);
+    set_color(cfg->color_hover, p->hover);
+    set_color(cfg->color_selection, p->selection);
+    set_color(cfg->color_text_dim, p->text_dim);
+    set_color(cfg->color_menu, p->menu);
+    set_color(cfg->color_tab, p->tab);
+    set_color(cfg->color_status, p->status);
+    set_color(cfg->color_scrollbar, p->scrollbar);
+    set_color(cfg->color_field, p->field);
 }
 
 static void normalize_theme(AtxConfig *cfg) {
@@ -136,6 +160,22 @@ static void normalize_theme(AtxConfig *cfg) {
             set_color(cfg->color_selection_text, fallback->selection_text);
         if (!cfg->color_border[0])
             set_color(cfg->color_border, fallback->border);
+        if (!cfg->color_hover[0])
+            set_color(cfg->color_hover, fallback->hover);
+        if (!cfg->color_selection[0])
+            set_color(cfg->color_selection, fallback->selection);
+        if (!cfg->color_text_dim[0])
+            set_color(cfg->color_text_dim, fallback->text_dim);
+        if (!cfg->color_menu[0])
+            set_color(cfg->color_menu, fallback->menu);
+        if (!cfg->color_tab[0])
+            set_color(cfg->color_tab, fallback->tab);
+        if (!cfg->color_status[0])
+            set_color(cfg->color_status, fallback->status);
+        if (!cfg->color_scrollbar[0])
+            set_color(cfg->color_scrollbar, fallback->scrollbar);
+        if (!cfg->color_field[0])
+            set_color(cfg->color_field, fallback->field);
     }
 }
 
@@ -262,6 +302,22 @@ static void apply_pair(AtxConfig *cfg, char *key, char *value) {
         set_color(cfg->color_selection_text, value);
     } else if (lower_eq(key, "color_border")) {
         set_color(cfg->color_border, value);
+    } else if (lower_eq(key, "color_hover")) {
+        set_color(cfg->color_hover, value);
+    } else if (lower_eq(key, "color_selection")) {
+        set_color(cfg->color_selection, value);
+    } else if (lower_eq(key, "color_text_dim")) {
+        set_color(cfg->color_text_dim, value);
+    } else if (lower_eq(key, "color_menu")) {
+        set_color(cfg->color_menu, value);
+    } else if (lower_eq(key, "color_tab")) {
+        set_color(cfg->color_tab, value);
+    } else if (lower_eq(key, "color_status")) {
+        set_color(cfg->color_status, value);
+    } else if (lower_eq(key, "color_scrollbar")) {
+        set_color(cfg->color_scrollbar, value);
+    } else if (lower_eq(key, "color_field")) {
+        set_color(cfg->color_field, value);
     }
     /* Unknown keys are ignored by design. */
 }
@@ -413,7 +469,7 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                               : (saved.density == ATX_DENSITY_COMFORTABLE
                                      ? "comfortable"
                                      : "normal");
-    char buf[2048];
+    char buf[4096];
     int n = snprintf(buf, sizeof buf,
                      "# atex configuration\n"
                      "show_hidden=%s\n"
@@ -432,6 +488,14 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      "color_accent=%s\n"
                      "color_selection_text=%s\n"
                      "color_border=%s\n"
+                     "color_hover=%s\n"
+                     "color_selection=%s\n"
+                     "color_text_dim=%s\n"
+                     "color_menu=%s\n"
+                     "color_tab=%s\n"
+                     "color_status=%s\n"
+                     "color_scrollbar=%s\n"
+                     "color_field=%s\n"
                      "header_transparency=%d\n"
                      "header_blur=%s\n"
                      "confirm_delete=%s\n"
@@ -445,6 +509,10 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      saved.color_surface, saved.color_sidebar,
                      saved.color_header, saved.color_text, saved.color_accent,
                      saved.color_selection_text, saved.color_border,
+                     saved.color_hover, saved.color_selection,
+                     saved.color_text_dim, saved.color_menu, saved.color_tab,
+                     saved.color_status, saved.color_scrollbar,
+                     saved.color_field,
                      header_transparency,
                      saved.header_blur ? "true" : "false",
                      saved.confirm_delete ? "true" : "false",

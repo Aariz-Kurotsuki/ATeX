@@ -45,6 +45,14 @@ typedef struct {
     char color_accent[ATX_COLOR_LEN];
     char color_selection_text[ATX_COLOR_LEN];
     char color_border[ATX_COLOR_LEN];
+    char color_hover[ATX_COLOR_LEN];
+    char color_selection[ATX_COLOR_LEN];
+    char color_text_dim[ATX_COLOR_LEN];
+    char color_menu[ATX_COLOR_LEN];
+    char color_tab[ATX_COLOR_LEN];
+    char color_status[ATX_COLOR_LEN];
+    char color_scrollbar[ATX_COLOR_LEN];
+    char color_field[ATX_COLOR_LEN];
     int header_transparency; /* percent 0..80, default 0 (opaque) */
     bool header_blur; /* ask compositor to blur behind the header bars */
     bool confirm_delete;

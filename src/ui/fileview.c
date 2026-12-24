@@ -440,16 +440,16 @@ static void view_entry_rect(AtxFileView *v, size_t vis_idx, int width,
     }
 }
 
-static void view_columns(AtxFileView *v, int width, int *name_w, int *desc_x,
+static void view_columns(AtxFileView *v, int width, int *name_w,
                          int *mod_x, int *type_x, int *size_x) {
     (void)v;
-    int desc_w = 180, mod_w = 140, type_w = 100, size_w = 90;
-    int fixed = desc_w + mod_w + type_w + size_w;
-    int nw = width - fixed - 8;
-    if (nw < 120) nw = 120;
+    int mod_w = width >= 680 ? 138 : 120;
+    int type_w = width >= 680 ? 124 : 98;
+    int size_w = width >= 680 ? 96 : 80;
+    int nw = width - mod_w - type_w - size_w - 8;
+    if (nw < 110) nw = 110;
     *name_w = nw;
-    *desc_x = nw + 8;
-    *mod_x = *desc_x + desc_w;
+    *mod_x = nw + 8;
     *type_x = *mod_x + mod_w;
     *size_x = *type_x + type_w;
 }
@@ -647,35 +647,6 @@ static void view_update_layout(AtxFileView *v, bool redraw) {
     if (redraw) gtk_widget_queue_draw(v->canvas);
 }
 
-static void format_size(uint64_t bytes, char *buf, size_t n) {
-    if (bytes < 1024) {
-        snprintf(buf, n, "%llu B", (unsigned long long)bytes);
-        return;
-    }
-    static const char *units[] = {"KB", "MB", "GB", "TB", "PB"};
-    double v = (double)bytes / 1024.0;
-    size_t u = 0;
-    while (v >= 1024.0 && u + 1 < sizeof units / sizeof units[0]) {
-        v /= 1024.0;
-        u++;
-    }
-    snprintf(buf, n, "%.1f %s", v, units[u]);
-}
-
-static const char *kind_label(AtxEntryKind kind, bool known) {
-    if (!known) return "File";
-    switch (kind) {
-        case ATX_KIND_DIR: return "File folder";
-        case ATX_KIND_FILE: return "File";
-        case ATX_KIND_SYMLINK: return "Symlink";
-        case ATX_KIND_FIFO: return "Pipe";
-        case ATX_KIND_SOCKET: return "Socket";
-        case ATX_KIND_CHARDEV: return "Character device";
-        case ATX_KIND_BLOCKDEV: return "Block device";
-        default: return "File";
-    }
-}
-
 static const char *icon_name_for(AtxEntryKind kind) {
     switch (kind) {
         case ATX_KIND_DIR: return "folder";
@@ -698,7 +669,7 @@ static const char *folder_icon_name(const char *name) {
 static const char *entry_icon_name(const AtxEntry *e) {
     if (!e) return "folder";
     if (e->kind == ATX_KIND_DIR) return folder_icon_name(e->name);
-    return icon_name_for(e->kind);
+    return atx_entry_icon_name(e->name, e->kind, e->kind_known);
 }
 
 static GdkPixbuf *load_icon(AtxFileView *v, const char *name, int size) {
@@ -1033,8 +1004,8 @@ static void view_draw_header(GtkWidget *widget, cairo_t *cr, gpointer data) {
     cairo_rectangle(cr, 0, HEADER_H - 1, width, 1);
     cairo_fill(cr);
 
-    int name_w, desc_x, mod_x, type_x, size_x;
-    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    int name_w, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &mod_x, &type_x, &size_x);
     char label[320];
     struct {
         const char *title;
@@ -1042,15 +1013,13 @@ static void view_draw_header(GtkWidget *widget, cairo_t *cr, gpointer data) {
         int x;
         int w;
         bool sortable;
-    } cols[5] = {
+    } cols[4] = {
         {"Name", ATX_SORT_NAME, 8, name_w, true},
-        {"Description", ATX_SORT_NAME, desc_x, 180, false},
-        {"Date modified", ATX_SORT_MODIFIED, mod_x, 140, true},
-        {"Type", ATX_SORT_TYPE, type_x, 100, true},
-        {"Size", ATX_SORT_SIZE, size_x, 90, true},
+        {"Date modified", ATX_SORT_MODIFIED, mod_x, 138, true},
+        {"Type", ATX_SORT_TYPE, type_x, 120, true},
+        {"Size", ATX_SORT_SIZE, size_x, 92, true},
     };
-    int ncols = v->mode == ATX_VIEW_LIST ? 1 : 5;
-    for (int i = 0; i < ncols; i++) {
+    for (int i = 0; i < 4; i++) {
         snprintf(label, sizeof label, "%s", cols[i].title);
         bool active = cols[i].sortable && v->sort_key == cols[i].key;
         if (active) {
@@ -1209,7 +1178,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 &base);
     atex_lookup(widget, "atex_text_color", "theme_text_color", &text_fb,
                 &text);
-    atex_lookup(widget, "atex_accent_color", "theme_selected_bg_color",
+    atex_lookup(widget, "atex_selection_color", "theme_selected_bg_color",
                 &sel_bg_fb, &sel_bg);
     atex_lookup(widget, "atex_selection_text_color", "theme_selected_fg_color",
                 &sel_fg_fb, &sel_fg);
@@ -1371,8 +1340,8 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
     long last = (long)ceil(clip_y2 / row_h);
     if (first < 0) first = 0;
     if (last >= (long)v->nvis) last = (long)v->nvis - 1;
-    int name_w, desc_x, mod_x, type_x, size_x;
-    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    int name_w, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &mod_x, &type_x, &size_x);
     for (long i = first; i <= last; i++) {
         AtxEntry *e = &v->listing.entries[v->visible[i]];
         atx_entry_ensure_kind(&v->listing, e);
@@ -1393,39 +1362,30 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
         draw_icon(v, cr, e->kind, entry_icon_name(e), 8,
                   y + (row_h - isize) / 2, isize);
         char *nm = safe_utf8(e->name);
-        if (v->mode == ATX_VIEW_LIST) {
-            draw_text(v, cr, nm, 30, y + (row_h - 16) / 2, width - 38, &fg,
-                      false);
-        } else {
-            draw_text(v, cr, nm, 30, y + (row_h - 16) / 2, name_w - 26, &fg,
-                      false);
-            const char *desc = view_desc_for(v, e->name);
-            if (desc && desc[0]) {
-                GdkRGBA dc = sel ? sel_fg : text;
-                dc.alpha = sel ? 0.88 : 0.58;
-                char *dtext = safe_utf8(desc);
-                draw_text(v, cr, dtext, desc_x,
-                          y + (row_h - 16) / 2, 172, &dc, false);
-                g_free(dtext);
+        draw_text(v, cr, nm, 30, y + (row_h - 16) / 2, name_w - 26, &fg,
+                  false);
+        char date[64] = "";
+        if (e->stat_loaded && e->stat_ok) {
+            struct tm tm;
+            time_t t = (time_t)e->mtime_sec;
+            if (localtime_r(&t, &tm)) {
+                strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
             }
-            char date[64] = "";
-            if (e->stat_loaded && e->stat_ok) {
-                struct tm tm;
-                time_t t = (time_t)e->mtime_sec;
-                if (localtime_r(&t, &tm)) {
-                    strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
-                }
-            }
-            draw_text(v, cr, date, mod_x, y + (row_h - 16) / 2, 134, &fg,
+        }
+        int date_w = type_x - mod_x - 6;
+        draw_text(v, cr, date, mod_x, y + (row_h - 16) / 2,
+                  date_w > 8 ? date_w : 100, &fg, false);
+        char tbuf[64];
+        atx_entry_type_label(e->name, e->kind, e->kind_known, tbuf,
+                             sizeof tbuf);
+        int type_w = size_x - type_x;
+        draw_text(v, cr, tbuf, type_x, y + (row_h - 16) / 2,
+                  type_w > 8 ? type_w - 6 : 90, &fg, false);
+        if (e->kind == ATX_KIND_FILE && e->stat_loaded && e->stat_ok) {
+            char sbuf[48];
+            atx_format_size(e->size, sbuf, sizeof sbuf);
+            draw_text(v, cr, sbuf, size_x, y + (row_h - 16) / 2, 88, &fg,
                       false);
-            draw_text(v, cr, kind_label(e->kind, e->kind_known), type_x,
-                      y + (row_h - 16) / 2, 96, &fg, false);
-            if (e->kind == ATX_KIND_FILE && e->stat_loaded && e->stat_ok) {
-                char sbuf[48];
-                format_size(e->size, sbuf, sizeof sbuf);
-                draw_text(v, cr, sbuf, size_x, y + (row_h - 16) / 2, 86, &fg,
-                          false);
-            }
         }
         g_free(nm);
     }
@@ -1931,15 +1891,11 @@ static gboolean view_header_press(GtkWidget *widget, GdkEventButton *ev,
     AtxFileView *v = data;
     if (ev->button != 1) return FALSE;
     int width = gtk_widget_get_allocated_width(v->header);
-    int name_w, desc_x, mod_x, type_x, size_x;
-    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    int name_w, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &mod_x, &type_x, &size_x);
     AtxSortKey key = v->sort_key;
-    if (v->mode == ATX_VIEW_LIST) {
+    if (ev->x < mod_x) {
         key = ATX_SORT_NAME;
-    } else if (ev->x < desc_x) {
-        key = ATX_SORT_NAME;
-    } else if (ev->x < mod_x) {
-        return TRUE; /* description column is not sortable */
     } else if (ev->x < type_x) {
         key = ATX_SORT_MODIFIED;
     } else if (ev->x < size_x) {

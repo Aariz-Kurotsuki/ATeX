@@ -18,6 +18,14 @@ typedef struct {
     const char *accent;         /* selection, focus and highlights */
     const char *selection_text; /* foreground on accent */
     const char *border;         /* separators and outlines */
+    const char *hover;          /* hover / highlight background */
+    const char *selection;      /* selected item background */
+    const char *text_dim;       /* secondary / dimmed foreground */
+    const char *menu;           /* menus, popovers and tooltips */
+    const char *tab;            /* active tab / title tab background */
+    const char *status;         /* status bar background */
+    const char *scrollbar;      /* scrollbar thumb */
+    const char *field;          /* entries, search and button surfaces */
 } AtxThemePreset;
 
 /* Built-in palettes (not including "system", which follows the GTK theme). */

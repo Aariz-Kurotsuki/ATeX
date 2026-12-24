@@ -291,6 +291,14 @@ static void test_config(const char *tmp) {
         "color_accent = #778899\n"
         "color_selection_text = #ffffff\n"
         "color_border = #aabbcc\n"
+        "color_hover = #111111\n"
+        "color_selection = #222222\n"
+        "color_text_dim = not-a-color\n"
+        "color_menu = #333333\n"
+        "color_tab = #444444\n"
+        "color_status = #555555\n"
+        "color_scrollbar = #666666\n"
+        "color_field = #777777\n"
         "header_transparency = 95\n"
         "header_blur = yes\n"
         "confirm_delete = no\n"
@@ -317,6 +325,14 @@ static void test_config(const char *tmp) {
     CHECK_STR(cfg.color_accent, "#778899");
     CHECK_STR(cfg.color_selection_text, "#ffffff");
     CHECK_STR(cfg.color_border, "#aabbcc");
+    CHECK_STR(cfg.color_hover, "#111111");
+    CHECK_STR(cfg.color_selection, "#222222");
+    CHECK_STR(cfg.color_text_dim, "#5c6677"); /* invalid -> preset fallback */
+    CHECK_STR(cfg.color_menu, "#333333");
+    CHECK_STR(cfg.color_tab, "#444444");
+    CHECK_STR(cfg.color_status, "#555555");
+    CHECK_STR(cfg.color_scrollbar, "#666666");
+    CHECK_STR(cfg.color_field, "#777777");
     CHECK(cfg.header_transparency == 80);
     CHECK(cfg.header_blur == true);
     CHECK(cfg.confirm_delete == false);
@@ -348,6 +364,8 @@ static void test_config(const char *tmp) {
     CHECK_STR(cfg.theme, "nord");
     CHECK_STR(cfg.color_bg, "#2e3440");
     CHECK_STR(cfg.color_accent, "#88c0d0");
+    CHECK_STR(cfg.color_hover, "#434c5e");
+    CHECK_STR(cfg.color_menu, "#3b4252");
     CHECK(cfg.density == ATX_DENSITY_COMFORTABLE);
     CHECK(cfg.sidebar_width == 400);
 
@@ -380,6 +398,14 @@ static void test_config(const char *tmp) {
     strcpy(cfg.color_accent, "#00aaff");
     strcpy(cfg.color_selection_text, "#ffffff");
     strcpy(cfg.color_border, "#505050");
+    strcpy(cfg.color_hover, "#606060");
+    strcpy(cfg.color_selection, "#707070");
+    strcpy(cfg.color_text_dim, "#b0b0b0");
+    strcpy(cfg.color_menu, "#282828");
+    strcpy(cfg.color_tab, "#383838");
+    strcpy(cfg.color_status, "#484848");
+    strcpy(cfg.color_scrollbar, "#585858");
+    strcpy(cfg.color_field, "#686868");
     cfg.density = ATX_DENSITY_COMPACT;
     cfg.sidebar_width = 180;
     cfg.header_transparency = 45;
@@ -389,6 +415,14 @@ static void test_config(const char *tmp) {
     CHECK_STR(cfg.theme, "custom");
     CHECK_STR(cfg.color_bg, "#101010");
     CHECK_STR(cfg.color_border, "#505050");
+    CHECK_STR(cfg.color_hover, "#606060");
+    CHECK_STR(cfg.color_selection, "#707070");
+    CHECK_STR(cfg.color_text_dim, "#b0b0b0");
+    CHECK_STR(cfg.color_menu, "#282828");
+    CHECK_STR(cfg.color_tab, "#383838");
+    CHECK_STR(cfg.color_status, "#484848");
+    CHECK_STR(cfg.color_scrollbar, "#585858");
+    CHECK_STR(cfg.color_field, "#686868");
     CHECK(cfg.density == ATX_DENSITY_COMPACT);
     CHECK(cfg.sidebar_width == 180);
     CHECK(cfg.header_transparency == 45);

@@ -75,7 +75,7 @@ typedef struct {
     GtkWidget *settings_scale;
     GtkWidget *settings_value;
     GtkWidget *settings_theme_combo;
-    GtkWidget *settings_colors[8];
+    GtkWidget *settings_colors[16];
     GtkWidget *settings_density_combo;
     GtkWidget *settings_sidebar_scale;
     GtkWidget *settings_sidebar_value;
@@ -205,18 +205,28 @@ static const char *ui_selection_size_str(AtxUi *ui, size_t *count_out,
 }
 
 static void ui_format_size(uint64_t bytes, char *buf, size_t n) {
-    if (bytes < 1024) {
-        snprintf(buf, n, "%llu B", (unsigned long long)bytes);
-        return;
+    atx_format_size(bytes, buf, n);
+}
+
+static void ui_format_bytes_exact(uint64_t bytes, char *buf, size_t n) {
+    if (!buf || n == 0) return;
+    char digits[32];
+    int len = snprintf(digits, sizeof digits, "%llu",
+                       (unsigned long long)bytes);
+    if (len < 0) len = 0;
+    char out[64];
+    size_t oi = 0;
+    for (int i = 0; i < len && oi + 2 < sizeof out; i++) {
+        if (i > 0 && (len - i) % 3 == 0) out[oi++] = ',';
+        out[oi++] = digits[i];
     }
-    static const char *units[] = {"KB", "MB", "GB", "TB", "PB"};
-    double v = (double)bytes / 1024.0;
-    size_t u = 0;
-    while (v >= 1024.0 && u + 1 < sizeof units / sizeof units[0]) {
-        v /= 1024.0;
-        u++;
-    }
-    snprintf(buf, n, "%.1f %s", v, units[u]);
+    out[oi] = '\0';
+    char full[128];
+    snprintf(full, sizeof full, "%s bytes", out);
+    size_t copy = strlen(full);
+    if (copy >= n) copy = n - 1;
+    memcpy(buf, full, copy);
+    buf[copy] = '\0';
 }
 
 static char *ui_single_selected_path(AtxUi *ui) {
@@ -1875,13 +1885,40 @@ static void ui_ctx_properties(GtkMenuItem *item, gpointer data) {
     if (!base) base = g_strdup(path);
     char *loc = atx_path_dirname_dup(path, &err);
     if (!loc) loc = g_strdup("");
-    char type[64];
+    char type[96];
     if (is_link) snprintf(type, sizeof type, "Symbolic link");
-    else if (S_ISDIR(st.st_mode)) snprintf(type, sizeof type, "Folder");
-    else if (S_ISREG(st.st_mode)) snprintf(type, sizeof type, "File");
-    else snprintf(type, sizeof type, "Special file");
-    char size[64] = "—";
-    if (!S_ISDIR(st.st_mode)) ui_format_size((uint64_t)st.st_size, size, sizeof size);
+    else atx_entry_type_label(base, atx_entry_kind_from_mode(st.st_mode),
+                              true, type, sizeof type);
+    char size[160] = "—";
+    char size_disk[160] = "—";
+    char contents[96] = "";
+    if (!S_ISDIR(st.st_mode)) {
+        char human[48], exact[64], disk_h[48], disk_e[64];
+        uint64_t bytes = (uint64_t)st.st_size;
+        ui_format_size(bytes, human, sizeof human);
+        ui_format_bytes_exact(bytes, exact, sizeof exact);
+        snprintf(size, sizeof size, "%s (%s)", human, exact);
+        uint64_t disk = (uint64_t)st.st_blocks * 512u;
+        if (disk > 0) {
+            ui_format_size(disk, disk_h, sizeof disk_h);
+            ui_format_bytes_exact(disk, disk_e, sizeof disk_e);
+            snprintf(size_disk, sizeof size_disk, "%s (%s)", disk_h, disk_e);
+        }
+    } else {
+        size_t n_items = 0;
+        DIR *dir = opendir(path);
+        if (dir) {
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL) {
+                if (strcmp(de->d_name, ".") != 0 &&
+                    strcmp(de->d_name, "..") != 0)
+                    n_items++;
+            }
+            closedir(dir);
+        }
+        snprintf(contents, sizeof contents, "%zu item%s", n_items,
+                 n_items == 1 ? "" : "s");
+    }
     char perms[16];
     mode_t mode = is_link ? lst.st_mode : st.st_mode;
     static const char rwx[] = "rwxrwxrwx";
@@ -1900,23 +1937,34 @@ static void ui_ctx_properties(GtkMenuItem *item, gpointer data) {
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Close",
         GTK_RESPONSE_CLOSE, NULL);
     ui_tag_dialog(d);
-    gtk_window_set_default_size(GTK_WINDOW(d), 460, -1);
+    gtk_window_set_default_size(GTK_WINDOW(d), 500, -1);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
     gtk_container_set_border_width(GTK_CONTAINER(grid), 16);
-    const char *keys[] = {"Name", "Location", "Type", "Size",
-                          "Modified", "Permissions", "Full path"};
-    const char *vals[] = {base, loc, type, size, modified, perms, path};
-    for (int i = 0; i < 7; i++) {
+    const char *keys[12];
+    const char *vals[12];
+    int nrows = 0;
+    keys[nrows] = "Name"; vals[nrows++] = base;
+    keys[nrows] = "Location"; vals[nrows++] = loc;
+    keys[nrows] = "Type"; vals[nrows++] = type;
+    keys[nrows] = "Size"; vals[nrows++] = size;
+    keys[nrows] = "Size on disk"; vals[nrows++] = size_disk;
+    if (S_ISDIR(st.st_mode)) {
+        keys[nrows] = "Contents"; vals[nrows++] = contents;
+    }
+    keys[nrows] = "Modified"; vals[nrows++] = modified;
+    keys[nrows] = "Permissions"; vals[nrows++] = perms;
+    keys[nrows] = "Full path"; vals[nrows++] = path;
+    for (int i = 0; i < nrows; i++) {
         GtkWidget *k = gtk_label_new(keys[i]);
         gtk_widget_set_halign(k, GTK_ALIGN_START);
         GtkWidget *v = gtk_label_new(vals[i]);
         gtk_widget_set_halign(v, GTK_ALIGN_START);
         gtk_label_set_selectable(GTK_LABEL(v), TRUE);
         gtk_label_set_line_wrap(GTK_LABEL(v), TRUE);
-        gtk_label_set_max_width_chars(GTK_LABEL(v), 46);
+        gtk_label_set_max_width_chars(GTK_LABEL(v), 52);
         if (i == 0) {
             char *markup = g_markup_printf_escaped("<b>%s</b>", vals[i]);
             gtk_label_set_markup(GTK_LABEL(v), markup);
@@ -3898,13 +3946,24 @@ enum {
     UI_COLOR_ACCENT,
     UI_COLOR_SEL_TEXT,
     UI_COLOR_BORDER,
+    UI_COLOR_HOVER,
+    UI_COLOR_SELECTION,
+    UI_COLOR_TEXT_DIM,
+    UI_COLOR_MENU,
+    UI_COLOR_TAB,
+    UI_COLOR_STATUS,
+    UI_COLOR_SCROLLBAR,
+    UI_COLOR_FIELD,
     UI_COLOR_COUNT
 };
 
 static const char *const ui_color_labels[UI_COLOR_COUNT] = {
     "Window background", "Content background", "Sidebar background",
     "Header / toolbar",   "Text",               "Accent / selection",
-    "Selection text",     "Borders",
+    "Selection text",     "Borders",            "Hover / highlight",
+    "Selected item",      "Secondary text",     "Menus / popups",
+    "Tab / title tab",    "Status bar",         "Scrollbar",
+    "Field / button",
 };
 
 static const char *const ui_color_theme_names[UI_COLOR_COUNT] = {
@@ -3912,6 +3971,10 @@ static const char *const ui_color_theme_names[UI_COLOR_COUNT] = {
     "theme_bg_color",       "theme_bg_color",
     "theme_fg_color",       "theme_selected_bg_color",
     "theme_selected_fg_color", "borders",
+    "theme_selected_bg_color", "theme_selected_bg_color",
+    "theme_fg_color",       "theme_base_color",
+    "theme_base_color",     "theme_bg_color",
+    "theme_fg_color",       "theme_base_color",
 };
 
 static char *ui_cfg_color_slot(AtxConfig *cfg, int slot) {
@@ -3924,6 +3987,14 @@ static char *ui_cfg_color_slot(AtxConfig *cfg, int slot) {
         case UI_COLOR_ACCENT: return cfg->color_accent;
         case UI_COLOR_SEL_TEXT: return cfg->color_selection_text;
         case UI_COLOR_BORDER: return cfg->color_border;
+        case UI_COLOR_HOVER: return cfg->color_hover;
+        case UI_COLOR_SELECTION: return cfg->color_selection;
+        case UI_COLOR_TEXT_DIM: return cfg->color_text_dim;
+        case UI_COLOR_MENU: return cfg->color_menu;
+        case UI_COLOR_TAB: return cfg->color_tab;
+        case UI_COLOR_STATUS: return cfg->color_status;
+        case UI_COLOR_SCROLLBAR: return cfg->color_scrollbar;
+        case UI_COLOR_FIELD: return cfg->color_field;
         default: return NULL;
     }
 }
@@ -3939,6 +4010,14 @@ static const char *ui_preset_color_value(const AtxThemePreset *p, int slot) {
         case UI_COLOR_ACCENT: return p->accent;
         case UI_COLOR_SEL_TEXT: return p->selection_text;
         case UI_COLOR_BORDER: return p->border;
+        case UI_COLOR_HOVER: return p->hover;
+        case UI_COLOR_SELECTION: return p->selection;
+        case UI_COLOR_TEXT_DIM: return p->text_dim;
+        case UI_COLOR_MENU: return p->menu;
+        case UI_COLOR_TAB: return p->tab;
+        case UI_COLOR_STATUS: return p->status;
+        case UI_COLOR_SCROLLBAR: return p->scrollbar;
+        case UI_COLOR_FIELD: return p->field;
         default: return NULL;
     }
 }
@@ -4087,15 +4166,10 @@ static void ui_settings_theme_changed(GtkComboBox *combo, gpointer data) {
     if (!id) return;
     if (strcmp(id, "system") == 0) {
         snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "system");
-        memset(ui->cfg.color_bg, 0, sizeof ui->cfg.color_bg);
-        memset(ui->cfg.color_surface, 0, sizeof ui->cfg.color_surface);
-        memset(ui->cfg.color_sidebar, 0, sizeof ui->cfg.color_sidebar);
-        memset(ui->cfg.color_header, 0, sizeof ui->cfg.color_header);
-        memset(ui->cfg.color_text, 0, sizeof ui->cfg.color_text);
-        memset(ui->cfg.color_accent, 0, sizeof ui->cfg.color_accent);
-        memset(ui->cfg.color_selection_text, 0,
-               sizeof ui->cfg.color_selection_text);
-        memset(ui->cfg.color_border, 0, sizeof ui->cfg.color_border);
+        for (int i = 0; i < UI_COLOR_COUNT; i++) {
+            char *slot = ui_cfg_color_slot(&ui->cfg, i);
+            if (slot) memset(slot, 0, ATX_COLOR_LEN);
+        }
     } else if (strcmp(id, "custom") == 0) {
         snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "custom");
         for (int i = 0; i < UI_COLOR_COUNT; i++) {
@@ -4595,6 +4669,20 @@ static void ui_more_open_admin(GtkMenuItem *item, gpointer data) {
     if (ui) ui_open_admin_window(ui, ui->nav.current);
 }
 
+static void ui_more_properties(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui) return;
+    char *one = ui_single_selected_path(ui);
+    const char *path = one ? one : ui->nav.current;
+    if (path) {
+        g_free(ui->ctx_target);
+        ui->ctx_target = g_strdup(path);
+        ui_ctx_properties(NULL, ui);
+    }
+    g_free(one);
+}
+
 static void ui_more_about(GtkMenuItem *item, gpointer data) {
     (void)item;
     ui_show_message(data, GTK_MESSAGE_INFO, "ATEX",
@@ -4721,10 +4809,21 @@ static void ui_reload_css(const AtxUi *ui) {
         const char *fb_accent = fb ? fb->accent : "#2563eb";
         const char *fb_sel = fb ? fb->selection_text : "#ffffff";
         const char *fb_border = fb ? fb->border : "#c4ccd8";
+        const char *fb_hover = fb ? fb->hover : "#dbe5f5";
+        const char *fb_selection = fb ? fb->selection : "#2563eb";
+        const char *fb_dim = fb ? fb->text_dim : "#5c6677";
+        const char *fb_menu = fb ? fb->menu : "#ffffff";
+        const char *fb_tab = fb ? fb->tab : "#ffffff";
+        const char *fb_status = fb ? fb->status : "#e6eaf0";
+        const char *fb_scroll = fb ? fb->scrollbar : "#9aa6b8";
+        const char *fb_field = fb ? fb->field : "#ffffff";
         char bg[ATX_COLOR_LEN], surface[ATX_COLOR_LEN];
         char sidebar[ATX_COLOR_LEN], header[ATX_COLOR_LEN];
         char text[ATX_COLOR_LEN], accent[ATX_COLOR_LEN];
         char sel[ATX_COLOR_LEN], border[ATX_COLOR_LEN];
+        char hover[ATX_COLOR_LEN], selection[ATX_COLOR_LEN];
+        char dim[ATX_COLOR_LEN], menu[ATX_COLOR_LEN], tab[ATX_COLOR_LEN];
+        char status[ATX_COLOR_LEN], scroll[ATX_COLOR_LEN], field[ATX_COLOR_LEN];
         ui_pick_color(cfg->color_bg, fb_bg, bg);
         ui_pick_color(cfg->color_surface, fb_surface, surface);
         ui_pick_color(cfg->color_sidebar, fb_sidebar, sidebar);
@@ -4733,6 +4832,14 @@ static void ui_reload_css(const AtxUi *ui) {
         ui_pick_color(cfg->color_accent, fb_accent, accent);
         ui_pick_color(cfg->color_selection_text, fb_sel, sel);
         ui_pick_color(cfg->color_border, fb_border, border);
+        ui_pick_color(cfg->color_hover, fb_hover, hover);
+        ui_pick_color(cfg->color_selection, fb_selection, selection);
+        ui_pick_color(cfg->color_text_dim, fb_dim, dim);
+        ui_pick_color(cfg->color_menu, fb_menu, menu);
+        ui_pick_color(cfg->color_tab, fb_tab, tab);
+        ui_pick_color(cfg->color_status, fb_status, status);
+        ui_pick_color(cfg->color_scrollbar, fb_scroll, scroll);
+        ui_pick_color(cfg->color_field, fb_field, field);
         g_string_append_printf(
             css,
             "@define-color atex_bg_color %s;\n"
@@ -4743,6 +4850,14 @@ static void ui_reload_css(const AtxUi *ui) {
             "@define-color atex_accent_color %s;\n"
             "@define-color atex_selection_text_color %s;\n"
             "@define-color atex_border_color %s;\n"
+            "@define-color atex_hover_color %s;\n"
+            "@define-color atex_selection_color %s;\n"
+            "@define-color atex_text_dim_color %s;\n"
+            "@define-color atex_menu_color %s;\n"
+            "@define-color atex_tab_color %s;\n"
+            "@define-color atex_status_color %s;\n"
+            "@define-color atex_scrollbar_color %s;\n"
+            "@define-color atex_field_color %s;\n"
             "@define-color theme_bg_color %s;\n"
             "@define-color theme_base_color %s;\n"
             "@define-color theme_fg_color %s;\n"
@@ -4756,9 +4871,10 @@ static void ui_reload_css(const AtxUi *ui) {
             "@define-color theme_unfocused_selected_bg_color %s;\n"
             "@define-color theme_unfocused_selected_fg_color %s;\n"
             "@define-color borders %s;\n",
-            bg, surface, sidebar, header, text, accent, sel, border, bg,
-            surface, text, text, accent, sel, bg, surface, text, text, accent,
-            sel, border);
+            bg, surface, sidebar, header, text, accent, sel, border, hover,
+            selection, dim, menu, tab, status, scroll, field, bg, surface,
+            text, text, accent, sel, bg, surface, text, text, accent, sel,
+            border);
     } else {
         g_string_append(
             css,
@@ -4769,7 +4885,15 @@ static void ui_reload_css(const AtxUi *ui) {
             "@define-color atex_text_color @theme_fg_color;\n"
             "@define-color atex_accent_color @theme_selected_bg_color;\n"
             "@define-color atex_selection_text_color @theme_selected_fg_color;\n"
-            "@define-color atex_border_color @borders;\n");
+            "@define-color atex_border_color @borders;\n"
+            "@define-color atex_hover_color alpha(@theme_selected_bg_color, 0.18);\n"
+            "@define-color atex_selection_color @theme_selected_bg_color;\n"
+            "@define-color atex_text_dim_color alpha(@theme_fg_color, 0.65);\n"
+            "@define-color atex_menu_color @theme_base_color;\n"
+            "@define-color atex_tab_color @theme_base_color;\n"
+            "@define-color atex_status_color @theme_bg_color;\n"
+            "@define-color atex_scrollbar_color alpha(@theme_fg_color, 0.30);\n"
+            "@define-color atex_field_color @theme_base_color;\n");
     }
     g_string_append_printf(
         css,
@@ -4777,21 +4901,21 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-window > box { background-color: @atex_bg_color; }\n"
         ".atex-window paned, .atex-window paned > box { background-color: transparent; }\n"
         "headerbar.atex-header { min-height: 36px; padding: 4px 8px 0 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; border-bottom: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
-        ".atex-tab { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); border-bottom: none; border-radius: 8px 8px 0 0; padding: 3px 6px; }\n"
+        ".atex-tab { background: @atex_tab_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); border-bottom: none; border-radius: 8px 8px 0 0; padding: 3px 6px; }\n"
         ".atex-tab button { padding: 2px 6px; min-height: 20px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
-        ".atex-tab button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
+        ".atex-tab button:hover { background: @atex_hover_color; border-radius: 5px; }\n"
         ".atex-tab-close { padding: 2px 4px; min-width: 16px; min-height: 16px; }\n"
         ".atex-navrow { padding: 6px 8px 4px 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; box-shadow: none; }\n"
         ".atex-navrow button { padding: 4px; min-width: 22px; min-height: 22px; background-image: none; background-color: transparent; color: @atex_text_color; border: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
-        ".atex-navrow button:hover { background-color: alpha(@atex_accent_color, 0.24); border-radius: 6px; }\n"
-        ".atex-addr { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); border-radius: 8px; padding: 0 4px; min-height: 30px; }\n"
+        ".atex-navrow button:hover { background-color: @atex_hover_color; border-radius: 6px; }\n"
+        ".atex-addr { background: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); border-radius: 8px; padding: 0 4px; min-height: 30px; }\n"
         ".atex-addr scrolledwindow, .atex-addr viewport { background: transparent; border: none; }\n"
         ".atex-addr scrolledwindow button, .atex-addr button { padding: 2px 6px; min-height: 22px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
-        ".atex-addr button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
+        ".atex-addr button:hover { background: @atex_hover_color; border-radius: 5px; }\n"
         ".atex-cmdbar { padding: 4px 8px 6px 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; border-bottom: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
-        ".atex-cmdbar button, .atex-cmdbar menubutton > button { padding: 4px 8px; min-height: 22px; border-radius: 6px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
+        ".atex-cmdbar button, .atex-cmdbar menubutton > button { padding: 4px 8px; min-height: 22px; border-radius: 6px; background-image: none; background-color: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
         ".atex-cmdbar button label, .atex-cmdbar menubutton > button label { color: @atex_text_color; }\n"
-        ".atex-cmdbar button:hover, .atex-cmdbar menubutton > button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
+        ".atex-cmdbar button:hover, .atex-cmdbar menubutton > button:hover { background-color: @atex_hover_color; }\n"
         ".atex-cmdbar button:checked, .atex-cmdbar button:active, .atex-cmdbar menubutton > button:checked, .atex-cmdbar menubutton > button:active { background-color: alpha(@atex_accent_color, 0.38); color: @atex_text_color; }\n"
         ".atex-cmdbar button:disabled, .atex-cmdbar menubutton > button:disabled { color: alpha(@atex_text_color, 0.45); background-color: alpha(@atex_surface_color, 0.55); border-color: alpha(@atex_border_color, 0.45); }\n"
         ".atex-cmdbar button:disabled label { color: alpha(@atex_text_color, 0.45); }\n"
@@ -4801,59 +4925,61 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-sidebar-scroll viewport, .atex-sidebar-scroll list { background-color: @atex_sidebar_color; background-image: none; }\n"
         ".atex-sidebar { background-color: @atex_sidebar_color; background-image: none; color: @atex_text_color; padding: 4px 0; border: none; }\n"
         ".atex-sidebar row { background-color: transparent; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 6px; border-radius: 6px; color: @atex_text_color; }\n"
-        ".atex-sidebar row:hover { background-color: alpha(@atex_accent_color, 0.12); color: @atex_text_color; }\n"
-        ".atex-sidebar row:selected { background-color: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
-        ".atex-sidebar row:selected:hover { background-color: alpha(@atex_accent_color, 0.28); color: @atex_text_color; }\n"
+        ".atex-sidebar row:hover { background-color: @atex_hover_color; color: @atex_text_color; }\n"
+        ".atex-sidebar row:selected { background-color: @atex_selection_color; color: @atex_selection_text_color; }\n"
+        ".atex-sidebar row:selected:hover { background-color: @atex_selection_color; color: @atex_selection_text_color; }\n"
         ".atex-sidebar row label { color: @atex_text_color; }\n"
-        ".atex-sidebar row:selected label { color: @atex_text_color; }\n"
+        ".atex-sidebar row:selected label { color: @atex_selection_text_color; }\n"
         ".atex-sidebar separator { background-color: alpha(@atex_border_color, 0.55); background-image: none; min-height: 1px; margin: 4px 12px; }\n"
         ".atex-sidebar scrolledwindow, .atex-sidebar viewport { background: transparent; }\n"
         ".atex-side-head { font-weight: bold; }\n"
         ".atex-sidebar row.drop-above { box-shadow: inset 0 2px 0 0 @atex_accent_color; }\n"
         ".atex-sidebar row.drop-below { box-shadow: inset 0 -2px 0 0 @atex_accent_color; }\n"
-        ".atex-sidebar row.drop-into { background: alpha(@atex_accent_color, 0.18); }\n"
+        ".atex-sidebar row.drop-into { background: @atex_hover_color; }\n"
         ".atex-window paned > separator { min-width: 1px; background-color: @atex_border_color; background-image: none; border: none; }\n"
-        ".atex-status { padding: 3px 10px; background-color: @atex_header_color; background-image: none; color: @atex_text_color; border: none; border-top: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
+        ".atex-status { padding: 3px 10px; background-color: @atex_status_color; background-image: none; color: @atex_text_color; border: none; border-top: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
         ".atex-window scrollbar, .atex-sidebar-scroll scrollbar { background-color: transparent; border: none; box-shadow: none; }\n"
-        ".atex-window scrollbar slider, .atex-sidebar-scroll scrollbar slider { background-color: alpha(@atex_text_color, 0.26); border: none; border-radius: 999px; min-width: 6px; min-height: 24px; margin: 3px; }\n"
-        ".atex-window scrollbar slider:hover, .atex-sidebar-scroll scrollbar slider:hover { background-color: alpha(@atex_text_color, 0.42); }\n"
-        ".atex-search { min-width: 200px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); box-shadow: none; }\n"
-        ".atex-search image { color: alpha(@atex_text_color, 0.75); }\n"
-        ".atex-search placeholder, .atex-search entry placeholder { color: alpha(@atex_text_color, 0.55); }\n"
+        ".atex-window scrollbar slider, .atex-sidebar-scroll scrollbar slider { background-color: @atex_scrollbar_color; border: none; border-radius: 999px; min-width: 6px; min-height: 24px; margin: 3px; }\n"
+        ".atex-window scrollbar slider:hover, .atex-sidebar-scroll scrollbar slider:hover { background-color: @atex_accent_color; }\n"
+        ".atex-search { min-width: 200px; background-image: none; background-color: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); box-shadow: none; }\n"
+        ".atex-search image { color: @atex_text_dim_color; }\n"
+        ".atex-search placeholder, .atex-search entry placeholder { color: @atex_text_dim_color; }\n"
         ".atex-dialog { background-color: @atex_bg_color; color: @atex_text_color; }\n"
         ".atex-dialog label { color: @atex_text_color; }\n"
-        ".atex-dialog .dim-label { color: alpha(@atex_text_color, 0.68); }\n"
+        ".atex-dialog .dim-label { color: @atex_text_dim_color; }\n"
         ".atex-dialog notebook { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 8px; }\n"
         ".atex-dialog notebook > header { background-color: @atex_header_color; border-bottom: 1px solid alpha(@atex_border_color, 0.6); }\n"
         ".atex-dialog notebook tab { background-color: transparent; color: @atex_text_color; border: none; box-shadow: none; padding: 6px 12px; }\n"
         ".atex-dialog notebook tab:checked { box-shadow: inset 0 -2px 0 0 @atex_accent_color; color: @atex_text_color; }\n"
         ".atex-dialog notebook stack, .atex-dialog scrolledwindow, .atex-dialog viewport { background-color: @atex_surface_color; color: @atex_text_color; }\n"
         ".atex-dialog treeview.view { background-color: @atex_surface_color; color: @atex_text_color; }\n"
-        ".atex-dialog treeview.view:selected { background-color: @atex_accent_color; color: @atex_selection_text_color; }\n"
-        ".atex-dialog entry { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; }\n"
-        ".atex-dialog button { background-image: none; background-color: @atex_header_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; text-shadow: none; }\n"
-        ".atex-dialog button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
+        ".atex-dialog treeview.view:selected { background-color: @atex_selection_color; color: @atex_selection_text_color; }\n"
+        ".atex-dialog entry { background-color: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; }\n"
+        ".atex-dialog button { background-image: none; background-color: @atex_field_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; text-shadow: none; }\n"
+        ".atex-dialog button:hover { background-color: @atex_hover_color; }\n"
         ".atex-dialog button:checked { background-color: alpha(@atex_accent_color, 0.35); }\n"
         ".atex-dialog colorbutton button { padding: 2px; }\n"
-        "menu, .menu, .context-menu { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; padding: 5px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
+        "menu, .menu, .context-menu { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; padding: 5px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
         "menu menuitem { background-color: transparent; background-image: none; color: @atex_text_color; padding: 6px 12px; margin: 1px 0; border-radius: 5px; box-shadow: none; text-shadow: none; }\n"
         "menu menuitem label { color: @atex_text_color; }\n"
-        "menu menuitem:hover, menu menuitem:selected, menu menuitem:focus { background-color: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
+        "menu menuitem:hover, menu menuitem:selected, menu menuitem:focus { background-color: @atex_hover_color; color: @atex_text_color; }\n"
         "menu menuitem:hover label, menu menuitem:selected label, menu menuitem:focus label { color: @atex_text_color; }\n"
-        "menu menuitem:disabled, menu menuitem:disabled label { color: alpha(@atex_text_color, 0.42); }\n"
+        "menu menuitem:disabled, menu menuitem:disabled label { color: @atex_text_dim_color; }\n"
         "menu menuitem arrow { color: @atex_text_color; }\n"
         "menu menuitem check, menu menuitem radio { color: @atex_text_color; }\n"
         "menu separator { background-color: alpha(@atex_border_color, 0.55); background-image: none; min-height: 1px; margin: 4px 8px; }\n"
-        "popover.background, popover { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 10px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
+        "popover.background, popover { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 10px; box-shadow: 0 6px 20px alpha(@atex_text_color, 0.18); }\n"
         "popover.background > box, popover.background > stack, popover.background scrolledwindow, popover.background viewport, popover scrolledwindow, popover viewport { background-color: transparent; color: @atex_text_color; }\n"
         "popover list, popover listbox { background-color: transparent; color: @atex_text_color; }\n"
         "popover row { background-color: transparent; color: @atex_text_color; padding: 6px 10px; border-radius: 6px; }\n"
-        "popover row:hover, popover row:selected { background-color: alpha(@atex_accent_color, 0.20); color: @atex_text_color; }\n"
-        "popover row label, popover row:hover label, popover row:selected label { color: @atex_text_color; }\n"
+        "popover row:hover { background-color: @atex_hover_color; color: @atex_text_color; }\n"
+        "popover row:selected { background-color: @atex_selection_color; color: @atex_selection_text_color; }\n"
+        "popover row label, popover row:hover label { color: @atex_text_color; }\n"
+        "popover row:selected label { color: @atex_selection_text_color; }\n"
         "popover separator { background-color: alpha(@atex_border_color, 0.55); min-height: 1px; }\n"
-        "combobox window.popup, window.popup, .popup-menu { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; }\n"
+        "combobox window.popup, window.popup, .popup-menu { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); border-radius: 8px; }\n"
         "combobox window.popup menuitem, window.popup menuitem { padding: 6px 10px; color: @atex_text_color; }\n"
-        "tooltip, tooltip.background { background-color: @atex_header_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 6px; }\n"
+        "tooltip, tooltip.background { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 6px; }\n"
         "tooltip label, tooltip * { color: @atex_text_color; }\n",
         bar_bg, bar_bg, bar_bg);
     if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
@@ -5202,6 +5328,7 @@ static void ui_build_window(AtxUi *ui) {
     ui_menu_add(more_menu, "New window", G_CALLBACK(ui_more_new_window), ui);
     ui_menu_add(more_menu, "Open as Administrator",
                 G_CALLBACK(ui_more_open_admin), ui);
+    ui_menu_add(more_menu, "Properties", G_CALLBACK(ui_more_properties), ui);
     ui_menu_add(more_menu, "Settings", G_CALLBACK(ui_settings_open), ui);
     ui_menu_sep(more_menu);
     ui_menu_add(more_menu, "About ATEX", G_CALLBACK(ui_more_about), ui);
