@@ -31,6 +31,7 @@
 #include "model/sidebar.h"
 #include "ops/archive.h"
 #include "ops/ops.h"
+#include "query/query.h"
 #include "status/status.h"
 #include "ui/chooser.h"
 #include "ui/portal.h"
@@ -96,6 +97,7 @@ typedef struct {
     int sb_pending_cat;
     size_t sb_pending_idx;
     GtkWidget *status_left, *status_right;
+    GtkWidget *status_atfind;
     GtkWidget *status_spinner;
     GtkWidget *term_revealer;
     GtkWidget *term_holder;
@@ -109,6 +111,15 @@ typedef struct {
     guint status_idle;
     guint scan_gen;
     bool scan_busy;
+    bool search_active;
+    bool search_busy;
+    guint search_gen;
+    GCancellable *search_cancel;
+    char *search_query;
+    char *search_root;
+    AtxSearchSource search_source;
+    size_t search_count;
+    bool search_truncated;
     char *pending_select_path;
     GtkWidget *context_menu;
     GtkWidget *settings_dialog;
@@ -130,6 +141,8 @@ typedef struct {
     char **clip_paths;
     size_t clip_count;
     bool clip_cut;
+    guint paste_gen;
+    bool paste_busy;
 
     AtxWatch watch;
     bool watch_open;
@@ -167,6 +180,8 @@ static void ui_open_admin_window(AtxUi *ui, const char *path);
 static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data);
 static void ui_preview_open(AtxUi *ui, const char *path);
 static void ui_preview_close(AtxUi *ui);
+static void ui_search_stop(AtxUi *ui, bool clear_entry);
+static void ui_update_atfind_indicator(AtxUi *ui);
 static void ui_runtime_stop(AtxUi *ui);
 static gboolean ui_on_window_destroy(GtkWidget *widget, gpointer data);
 
@@ -464,6 +479,30 @@ static char *ui_single_selected_path(AtxUi *ui) {
     return out;
 }
 
+static void ui_update_atfind_indicator(AtxUi *ui) {
+    if (!ui || !ui->status_atfind) return;
+    char *path = NULL;
+    bool present = atx_atfind_index_present(&ui->dirs, &path);
+    if (present) {
+        gtk_label_set_text(GTK_LABEL(ui->status_atfind), "atfind: index");
+        char *disp = display_for_path(path, ui->dirs.home);
+        char *tip = g_strdup_printf(
+            "ATLAS constellation: status published; recursive search uses the "
+            "atfind index at %s",
+            disp && disp[0] ? disp : path);
+        gtk_widget_set_tooltip_text(ui->status_atfind, tip);
+        g_free(tip);
+        g_free(disp);
+    } else {
+        gtk_label_set_text(GTK_LABEL(ui->status_atfind), "atfind: scan");
+        gtk_widget_set_tooltip_text(
+            ui->status_atfind,
+            "ATLAS constellation: status published; no atfind index, so "
+            "recursive search scans directly");
+    }
+    g_free(path);
+}
+
 static void ui_update_selection(AtxUi *ui) {
     size_t sel_n = 0;
     uint64_t sel_bytes = 0;
@@ -473,8 +512,18 @@ static void ui_update_selection(AtxUi *ui) {
     size_t total = l ? l->count : 0;
     size_t shown = atx_file_view_visible_count(ATX_FILE_VIEW(ui->view));
     const char *filter = gtk_entry_get_text(GTK_ENTRY(ui->search_entry));
-    char buf[256];
-    if (loading)
+    char buf[384];
+    if (ui->search_active && ui->search_busy) {
+        snprintf(buf, sizeof buf, "Searching for \xe2\x80\x9c%s\xe2\x80\x9d\xe2\x80\xa6",
+                 ui->search_query ? ui->search_query : "");
+    } else if (ui->search_active) {
+        snprintf(buf, sizeof buf, "%zu match%s for \xe2\x80\x9c%s\xe2\x80\x9d   %s%s",
+                 ui->search_count, ui->search_count == 1 ? "" : "es",
+                 ui->search_query ? ui->search_query : "",
+                 ui->search_source == ATX_SEARCH_SOURCE_ATFIND ? "atfind"
+                                                               : "scan",
+                 ui->search_truncated ? " (truncated)" : "");
+    } else if (loading)
         snprintf(buf, sizeof buf, "Loading folder\xe2\x80\xa6");
     else if (filter && filter[0])
         snprintf(buf, sizeof buf, "%zu of %zu items", shown, total);
@@ -777,10 +826,13 @@ static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
     if (!old_path || strcmp(old_path, new_path) != 0)
         atx_file_view_clear_selection(ATX_FILE_VIEW(ui->view));
     atx_file_view_set_filter(ATX_FILE_VIEW(ui->view),
-                             gtk_entry_get_text(GTK_ENTRY(ui->search_entry)));
+                             ui->search_active
+                                 ? ""
+                                 : gtk_entry_get_text(
+                                       GTK_ENTRY(ui->search_entry)));
     bool is_home = ui->dirs.home && new_path &&
                    strcmp(new_path, ui->dirs.home) == 0;
-    bool quick = is_home && !ui->home_full;
+    bool quick = !ui->search_active && is_home && !ui->home_full;
     atx_file_view_set_quick_access(ATX_FILE_VIEW(ui->view), quick);
     atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view),
                                 quick ? ATX_VIEW_GRID : ui->cfg.view);
@@ -799,6 +851,7 @@ static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
     ui_update_nav_buttons(ui);
     ui_build_breadcrumbs(ui);
     ui_sync_sidebar(ui);
+    ui_update_atfind_indicator(ui);
     ui_update_selection(ui);
     ui_publish_status(ui);
 }
@@ -944,6 +997,280 @@ static void ui_stat_done(GObject *source, GAsyncResult *res, gpointer data) {
     ui_stat_result_free(r);
 }
 
+/* ---------------- recursive search (atfind-backed when available) ---------------- */
+
+typedef struct {
+    guint gen;
+    char *root;
+    char *pattern;
+    bool hidden;
+} UiSearchJob;
+
+typedef struct {
+    guint gen;
+    AtxDirListing listing;
+    AtxSearchSource source;
+    bool truncated;
+    bool canceled;
+    bool ok;
+    AtxError err;
+} UiSearchResult;
+
+static void ui_search_job_free(gpointer ptr) {
+    UiSearchJob *job = ptr;
+    if (!job) return;
+    g_free(job->root);
+    g_free(job->pattern);
+    g_free(job);
+}
+
+static void ui_search_result_free(gpointer ptr) {
+    UiSearchResult *r = ptr;
+    if (!r) return;
+    atx_dir_listing_free(&r->listing);
+    g_free(r);
+}
+
+static bool ui_search_cancel_cb(void *ud) {
+    return ud && g_cancellable_is_cancelled(G_CANCELLABLE(ud));
+}
+
+static char *ui_search_relpath(const char *root, const char *path) {
+    if (!path || !path[0] || !root || !root[0]) return g_strdup(path ? path : "");
+    if (strcmp(root, "/") == 0)
+        return g_strdup(path[0] == '/' ? path + 1 : path);
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl - 1] == '/') rl--;
+    if (strncmp(path, root, rl) == 0) {
+        const char *rest = path + rl;
+        if (*rest == '/') rest++;
+        if (*rest) return g_strdup(rest);
+    }
+    return g_strdup(path[0] == '/' ? path + 1 : path);
+}
+
+static void ui_search_thread(GTask *task, gpointer source, gpointer data,
+                             GCancellable *cancellable) {
+    (void)source;
+    UiSearchJob *job = data;
+    UiSearchResult *r = g_new0(UiSearchResult, 1);
+    r->gen = job->gen;
+    r->listing.path = g_strdup(job->root);
+    r->listing.complete = true;
+    atx_error_clear(&r->err);
+
+    AtxSearchOptions opts;
+    atx_search_options_init(&opts);
+    opts.backend = ATX_SEARCH_AUTO;
+    opts.hidden = job->hidden;
+    opts.ignore_case = false;
+    opts.max_depth = 32;
+    opts.limit = 500;
+    opts.root = job->root;
+    opts.pattern = job->pattern;
+    opts.cancel = ui_search_cancel_cb;
+    opts.cancel_ud = cancellable;
+
+    AtxSearch *s = NULL;
+    if (atx_search_open(&s, &opts, &r->err) != 0 || !s) {
+        r->ok = false;
+        r->source = ATX_SEARCH_SOURCE_SCAN;
+        g_task_return_pointer(task, r, ui_search_result_free);
+        return;
+    }
+
+    AtxEntry *entries = NULL;
+    size_t count = 0, cap = 0;
+    for (;;) {
+        char *path = NULL;
+        AtxError nerr;
+        atx_error_clear(&nerr);
+        int rc = atx_search_next(s, &path, &nerr);
+        if (rc == 1) {
+            if (path) {
+                AtxEntry e;
+                AtxError serr;
+                atx_error_clear(&serr);
+                if (atx_stat_path(path, &e, &serr) == 0) {
+                    g_free(e.name);
+                    e.name = ui_search_relpath(job->root, path);
+                    e.hidden = false;
+                    if (e.name) {
+                        if (count == cap) {
+                            size_t ncap = cap ? cap * 2 : 32;
+                            AtxEntry *ne =
+                                g_try_renew(AtxEntry, entries, ncap);
+                            if (ne) {
+                                entries = ne;
+                                cap = ncap;
+                            }
+                        }
+                        if (count < cap) entries[count++] = e;
+                        else atx_entry_clear(&e);
+                    } else {
+                        atx_entry_clear(&e);
+                    }
+                }
+                g_free(path);
+            }
+            continue;
+        }
+        if (rc < 0 && nerr.message[0] && !r->err.message[0])
+            r->err = nerr;
+        break;
+    }
+    r->source = atx_search_source(s);
+    r->truncated = atx_search_truncated(s);
+    r->canceled = atx_search_canceled(s) ||
+                  (cancellable && g_cancellable_is_cancelled(cancellable));
+    atx_search_close(s);
+
+    r->listing.entries = entries;
+    r->listing.count = count;
+    AtxListOptions so;
+    atx_list_options_init(&so);
+    so.show_hidden = true;
+    so.dirs_first = false;
+    so.sort_key = ATX_SORT_NAME;
+    so.sort_descending = false;
+    AtxError sort_err;
+    atx_error_clear(&sort_err);
+    (void)atx_dir_listing_sort(&r->listing, &so, &sort_err);
+    r->ok = !r->canceled;
+    g_task_return_pointer(task, r, ui_search_result_free);
+}
+
+static void ui_search_done(GObject *source, GAsyncResult *res, gpointer data) {
+    (void)source;
+    AtxUi *ui = data;
+    UiSearchResult *r = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (!r) {
+        if (!ui->destroying) {
+            ui->search_busy = false;
+            ui_spinner_set(ui, false);
+            ui_update_selection(ui);
+        }
+        return;
+    }
+    if (ui->destroying || !ui->search_active ||
+        r->gen != ui->search_gen) {
+        ui_search_result_free(r);
+        return;
+    }
+    g_clear_object(&ui->search_cancel);
+    ui->search_busy = false;
+    ui_spinner_set(ui, false);
+    if (r->canceled) {
+        ui_search_result_free(r);
+        return;
+    }
+    if (!r->ok || !r->listing.path) {
+        char msg[640];
+        snprintf(msg, sizeof msg, "%s",
+                 r->err.message[0] ? r->err.message : "Search failed");
+        char *copy = g_strdup(msg);
+        ui_search_result_free(r);
+        ui->search_active = false;
+        g_clear_pointer(&ui->search_query, g_free);
+        g_clear_pointer(&ui->search_root, g_free);
+        if (!ui->destroying)
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", copy);
+        g_free(copy);
+        ui_reload(ui);
+        return;
+    }
+    ui->search_source = r->source;
+    ui->search_truncated = r->truncated;
+    ui->search_count = r->listing.count;
+    size_t nres = r->listing.count;
+    ui_install_listing(ui, &r->listing);
+    if (nres == 0)
+        atx_file_view_set_empty_message(ATX_FILE_VIEW(ui->view),
+                                        "No matching files or folders");
+    ui_update_selection(ui);
+    ui_search_result_free(r);
+}
+
+static void ui_search_cancel_worker(AtxUi *ui) {
+    if (!ui) return;
+    ui->search_gen++;
+    if (ui->search_cancel) {
+        g_cancellable_cancel(ui->search_cancel);
+        g_clear_object(&ui->search_cancel);
+    }
+}
+
+static void ui_search_stop(AtxUi *ui, bool clear_entry) {
+    if (!ui) return;
+    ui_search_cancel_worker(ui);
+    ui->search_active = false;
+    ui->search_busy = false;
+    ui->search_truncated = false;
+    ui->search_count = 0;
+    g_clear_pointer(&ui->search_query, g_free);
+    g_clear_pointer(&ui->search_root, g_free);
+    if (clear_entry && ui->search_entry) {
+        ui->syncing_filter = true;
+        gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+        ui->syncing_filter = false;
+    }
+}
+
+static void ui_search_start(AtxUi *ui) {
+    if (!ui || !ui->search_entry || !ui->nav.current) return;
+    const char *query = gtk_entry_get_text(GTK_ENTRY(ui->search_entry));
+    if (!query || !query[0]) {
+        ui_search_stop(ui, false);
+        ui_reload(ui);
+        return;
+    }
+    ui_search_cancel_worker(ui);
+    ui->scan_gen++;
+    ui->scan_busy = false;
+    g_clear_pointer(&ui->search_query, g_free);
+    g_clear_pointer(&ui->search_root, g_free);
+    ui->search_query = g_strdup(query);
+    ui->search_root = g_strdup(ui->nav.current);
+    ui->search_active = true;
+    ui->search_busy = true;
+    ui->search_truncated = false;
+    ui->search_count = 0;
+    guint gen = ui->search_gen;
+    ui->search_cancel = g_cancellable_new();
+
+    ui_preview_close(ui);
+    g_clear_pointer(&ui->pending_select_path, g_free);
+    atx_file_view_clear_selection(ATX_FILE_VIEW(ui->view));
+    atx_file_view_set_listing(ATX_FILE_VIEW(ui->view), NULL);
+    atx_file_view_set_empty_message(ATX_FILE_VIEW(ui->view), NULL);
+    atx_file_view_set_loading(ATX_FILE_VIEW(ui->view), true);
+    ui_spinner_set(ui, true);
+    ui_update_selection(ui);
+
+    UiSearchJob *job = g_new0(UiSearchJob, 1);
+    job->gen = gen;
+    job->root = g_strdup(ui->search_root);
+    job->pattern = g_strdup(ui->search_query);
+    job->hidden = ui->cfg.show_hidden;
+    GTask *task = g_task_new(NULL, ui->search_cancel, ui_search_done, ui);
+    g_task_set_task_data(task, job, ui_search_job_free);
+    g_task_run_in_thread(task, ui_search_thread);
+    g_object_unref(task);
+}
+
+static void ui_search_activate(GtkEntry *entry, gpointer data) {
+    (void)entry;
+    ui_search_start(data);
+}
+
+static void ui_search_stop_signal(GtkSearchEntry *entry, gpointer data) {
+    (void)entry;
+    AtxUi *ui = data;
+    if (!ui || !ui->search_active) return;
+    ui_search_stop(ui, true);
+    ui_reload(ui);
+}
+
 static void ui_scan_done(GObject *source, GAsyncResult *res, gpointer data) {
     (void)source;
     AtxUi *ui = data;
@@ -988,6 +1315,7 @@ static void ui_scan_done(GObject *source, GAsyncResult *res, gpointer data) {
 
 static void ui_scan_start(AtxUi *ui, bool clear_view) {
     if (!ui || ui->destroying || !ui->nav.current) return;
+    if (ui->search_active || ui->search_busy) ui_search_stop(ui, false);
     guint gen = ++ui->scan_gen;
     if (clear_view) {
         ui_preview_close(ui);
@@ -1444,6 +1772,12 @@ static void ui_filter_changed(GtkEditable *editable, gpointer data) {
     AtxUi *ui = data;
     if (ui->syncing_filter) return;
     const char *text = gtk_entry_get_text(GTK_ENTRY(editable));
+    if (ui->search_active || ui->search_busy) {
+        ui_search_stop(ui, false);
+        atx_file_view_set_filter(ATX_FILE_VIEW(ui->view), text);
+        ui_reload(ui);
+        return;
+    }
     atx_file_view_set_filter(ATX_FILE_VIEW(ui->view), text);
     ui_update_selection(ui);
 }
@@ -2558,7 +2892,8 @@ static void ui_delete_clicked(GtkButton *btn, gpointer data) {
     ui_delete_selected(data, false);
 }
 
-static int ui_choose_conflict(AtxUi *ui, bool move) {
+static int ui_choose_conflict(AtxUi *ui, bool move, const AtxPreflight *pf,
+                              size_t nsrcs, const char *dst) {
     GtkWidget *d = gtk_dialog_new_with_buttons(
         "File conflict", GTK_WINDOW(ui->window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
@@ -2570,10 +2905,45 @@ static int ui_choose_conflict(AtxUi *ui, bool move) {
     ui_tag_dialog(d);
     gtk_dialog_set_default_response(GTK_DIALOG(d), 2);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
-    GtkWidget *lbl = gtk_label_new(
-        "The destination already contains an item with this name.\n"
-        "Choose how to continue.");
+
+    GString *msg = g_string_new(NULL);
+    if (pf) {
+        g_string_append_printf(
+            msg,
+            "Preflight found %llu conflicting item%s in the destination.\n",
+            (unsigned long long)pf->conflicts,
+            pf->conflicts == 1 ? "" : "s");
+        char need[48] = "0 B", freeb[48] = "unknown";
+        ui_format_size(pf->needed_bytes, need, sizeof need);
+        if (pf->free_known)
+            ui_format_size(pf->free_bytes, freeb, sizeof freeb);
+        g_string_append_printf(
+            msg, "%s %zu item%s: %llu file%s, %llu folder%s, %s.\n",
+            move ? "Moving" : "Copying", nsrcs, nsrcs == 1 ? "" : "s",
+            (unsigned long long)pf->files, pf->files == 1 ? "" : "s",
+            (unsigned long long)pf->dirs, pf->dirs == 1 ? "" : "s", need);
+        g_string_append_printf(
+            msg, "Free space: %s%s\n", freeb,
+            pf->free_known && !pf->enough_space ? " (not enough)" : "");
+        if (pf->missing || pf->unreadable) {
+            g_string_append_printf(msg, "Unavailable sources: %llu missing, "
+                                        "%llu unreadable.\n",
+                                   (unsigned long long)pf->missing,
+                                   (unsigned long long)pf->unreadable);
+        }
+    } else {
+        g_string_append(msg, "The destination already contains an item with "
+                             "this name.\n");
+    }
+    if (dst && dst[0])
+        g_string_append_printf(msg, "Destination: %s\n", dst);
+    g_string_append(msg, "Choose how to continue.");
+
+    GtkWidget *lbl = gtk_label_new(msg->str);
+    g_string_free(msg, TRUE);
     gtk_label_set_line_wrap(GTK_LABEL(lbl), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(lbl), 64);
+    gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
     gtk_widget_set_margin_start(lbl, 14);
     gtk_widget_set_margin_end(lbl, 14);
     gtk_widget_set_margin_top(lbl, 14);
@@ -2591,69 +2961,72 @@ static int ui_choose_conflict(AtxUi *ui, bool move) {
     }
 }
 
-static bool ui_target_exists(const char *dst, const char *src) {
-    const char *base = strrchr(src, '/');
-    base = base ? base + 1 : src;
-    char *target = atx_path_join(dst, base, NULL);
-    if (!target) return false;
-    struct stat st;
-    bool exists = lstat(target, &st) == 0;
-    g_free(target);
-    return exists;
+typedef struct {
+    guint gen;
+    char **srcs;
+    size_t nsrcs;
+    char *dst;
+    bool cut;
+    bool recursive;
+    bool follow;
+} UiPasteJob;
+
+typedef struct {
+    guint gen;
+    char **srcs;
+    size_t nsrcs;
+    char *dst;
+    bool cut;
+    AtxPreflight pf;
+    bool ok;
+    AtxError err;
+} UiPasteCheck;
+
+static void ui_paste_job_free(gpointer ptr) {
+    UiPasteJob *job = ptr;
+    if (!job) return;
+    g_strfreev(job->srcs);
+    g_free(job->dst);
+    g_free(job);
 }
 
-static void ui_paste(GtkButton *btn, gpointer data) {
-    (void)btn;
-    AtxUi *ui = data;
-    if (!ui->nav.current) return;
-    char **internal = NULL;
-    size_t internal_n = 0;
-    bool cut = false;
-    if (ui->clip_count > 0) {
-        internal = g_new0(char *, ui->clip_count + 1);
-        for (size_t i = 0; i < ui->clip_count; i++)
-            internal[i] = g_strdup(ui->clip_paths[i]);
-        internal_n = ui->clip_count;
-        cut = ui->clip_cut;
-    } else {
-        gchar *text = gtk_clipboard_wait_for_text(
-            gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
-        if (text && text[0]) {
-            char **parts = g_strsplit(text, "\n", -1);
-            for (size_t i = 0; parts[i]; i++) {
-                g_strstrip(parts[i]);
-                if (parts[i][0] && parts[i][0] == '/') {
-                    internal = g_renew(char *, internal, internal_n + 2);
-                    internal[internal_n++] = g_strdup(parts[i]);
-                    internal[internal_n] = NULL;
-                }
-            }
-            g_strfreev(parts);
-        }
-        g_free(text);
-    }
-    if (internal_n == 0) {
-        g_free(internal);
-        return;
-    }
-    bool conflict = false;
-    for (size_t i = 0; i < internal_n; i++) {
-        if (!g_file_test(internal[i], G_FILE_TEST_EXISTS)) continue;
-        if (ui_target_exists(ui->nav.current, internal[i])) {
-            conflict = true;
-            break;
-        }
-    }
-    AtxConflictPolicy policy = ATX_CONFLICT_FAIL;
-    if (conflict) {
-        int choice = ui_choose_conflict(ui, cut);
-        if (choice < 0) {
-            g_strfreev(internal);
-            return;
-        }
-        policy = (AtxConflictPolicy)choice;
-        if (cut && policy == ATX_CONFLICT_MERGE) policy = ATX_CONFLICT_KEEP_BOTH;
-    }
+static void ui_paste_check_free(gpointer ptr) {
+    UiPasteCheck *r = ptr;
+    if (!r) return;
+    g_strfreev(r->srcs);
+    g_free(r->dst);
+    g_free(r);
+}
+
+static void ui_paste_preflight_thread(GTask *task, gpointer source,
+                                      gpointer data, GCancellable *cancellable) {
+    (void)source;
+    (void)cancellable;
+    UiPasteJob *job = data;
+    UiPasteCheck *r = g_new0(UiPasteCheck, 1);
+    r->gen = job->gen;
+    r->srcs = job->srcs;
+    job->srcs = NULL;
+    r->nsrcs = job->nsrcs;
+    r->dst = job->dst;
+    job->dst = NULL;
+    r->cut = job->cut;
+    atx_error_clear(&r->err);
+    AtxPreflightRequest req;
+    memset(&req, 0, sizeof req);
+    req.srcs = (const char *const *)r->srcs;
+    req.nsrcs = r->nsrcs;
+    req.dst = r->dst;
+    req.move = r->cut;
+    req.recursive = job->recursive;
+    req.follow_symlinks = job->follow;
+    req.conflict = ATX_CONFLICT_FAIL;
+    r->ok = atx_op_preflight(&req, &r->pf, &r->err) == 0;
+    g_task_return_pointer(task, r, ui_paste_check_free);
+}
+
+static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
+                             bool cut, AtxConflictPolicy policy) {
     char first_err[512] = "";
     int failures = 0;
     bool any_ok = false;
@@ -2705,6 +3078,96 @@ static void ui_paste(GtkButton *btn, gpointer data) {
     g_strfreev(internal);
     ui_reload(ui);
     if (failures > 0) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+}
+
+static void ui_paste_preflight_done(GObject *source, GAsyncResult *res,
+                                    gpointer data) {
+    (void)source;
+    AtxUi *ui = data;
+    UiPasteCheck *r = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (!r) return;
+    if (ui->destroying || r->gen != ui->paste_gen) {
+        ui_paste_check_free(r);
+        return;
+    }
+    ui->paste_busy = false;
+    if (!r->ok) {
+        char msg[640];
+        snprintf(msg, sizeof msg, "%s",
+                 r->err.message[0] ? r->err.message : "Preflight failed");
+        char *copy = g_strdup(msg);
+        ui_paste_check_free(r);
+        if (!ui->destroying)
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", copy);
+        g_free(copy);
+        return;
+    }
+    AtxConflictPolicy policy = ATX_CONFLICT_FAIL;
+    if (r->pf.conflicts > 0) {
+        int choice = ui_choose_conflict(ui, r->cut, &r->pf, r->nsrcs, r->dst);
+        if (choice < 0) {
+            ui_paste_check_free(r);
+            return;
+        }
+        policy = (AtxConflictPolicy)choice;
+        if (r->cut && policy == ATX_CONFLICT_MERGE)
+            policy = ATX_CONFLICT_KEEP_BOTH;
+    }
+    char **srcs = r->srcs;
+    r->srcs = NULL;
+    size_t n = r->nsrcs;
+    bool cut = r->cut;
+    ui_paste_check_free(r);
+    ui_paste_execute(ui, srcs, n, cut, policy);
+}
+
+static void ui_paste(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui->nav.current || ui->paste_busy) return;
+    char **internal = NULL;
+    size_t internal_n = 0;
+    bool cut = false;
+    if (ui->clip_count > 0) {
+        internal = g_new0(char *, ui->clip_count + 1);
+        for (size_t i = 0; i < ui->clip_count; i++)
+            internal[i] = g_strdup(ui->clip_paths[i]);
+        internal_n = ui->clip_count;
+        cut = ui->clip_cut;
+    } else {
+        gchar *text = gtk_clipboard_wait_for_text(
+            gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+        if (text && text[0]) {
+            char **parts = g_strsplit(text, "\n", -1);
+            for (size_t i = 0; parts[i]; i++) {
+                g_strstrip(parts[i]);
+                if (parts[i][0] && parts[i][0] == '/') {
+                    internal = g_renew(char *, internal, internal_n + 2);
+                    internal[internal_n++] = g_strdup(parts[i]);
+                    internal[internal_n] = NULL;
+                }
+            }
+            g_strfreev(parts);
+        }
+        g_free(text);
+    }
+    if (internal_n == 0) {
+        g_strfreev(internal);
+        return;
+    }
+    ui->paste_busy = true;
+    UiPasteJob *job = g_new0(UiPasteJob, 1);
+    job->gen = ++ui->paste_gen;
+    job->srcs = internal;
+    job->nsrcs = internal_n;
+    job->dst = g_strdup(ui->nav.current);
+    job->cut = cut;
+    job->recursive = true;
+    job->follow = ui->cfg.follow_symlinks;
+    GTask *task = g_task_new(NULL, NULL, ui_paste_preflight_done, ui);
+    g_task_set_task_data(task, job, ui_paste_job_free);
+    g_task_run_in_thread(task, ui_paste_preflight_thread);
+    g_object_unref(task);
 }
 
 /* ---------------- context menu ---------------- */
@@ -3656,6 +4119,12 @@ static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
     if (ev->keyval == GDK_KEY_Escape && ui->preview_revealer &&
         gtk_revealer_get_reveal_child(GTK_REVEALER(ui->preview_revealer))) {
         ui_preview_close(ui);
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_Escape &&
+        (ui->search_active || ui->search_busy)) {
+        ui_search_stop(ui, true);
+        ui_reload(ui);
         return TRUE;
     }
     bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
@@ -6508,10 +6977,16 @@ static void ui_build_window(AtxUi *ui) {
     gtk_style_context_add_class(gtk_widget_get_style_context(ui->search_entry),
                                 "atex-search");
     gtk_widget_set_size_request(ui->search_entry, 220, -1);
-    gtk_widget_set_tooltip_text(ui->search_entry,
-                                "Filter names in the current folder (Ctrl+F)");
+    gtk_widget_set_tooltip_text(
+        ui->search_entry,
+        "Filter names in the current folder (Ctrl+F); press Enter to search "
+        "recursively");
     g_signal_connect(ui->search_entry, "changed",
                      G_CALLBACK(ui_filter_changed), ui);
+    g_signal_connect(ui->search_entry, "activate",
+                     G_CALLBACK(ui_search_activate), ui);
+    g_signal_connect(ui->search_entry, "stop-search",
+                     G_CALLBACK(ui_search_stop_signal), ui);
     gtk_box_pack_start(GTK_BOX(nav), ui->search_entry, FALSE, FALSE, 4);
     gtk_box_pack_start(GTK_BOX(vbox), nav, FALSE, FALSE, 0);
 
@@ -6813,6 +7288,11 @@ static void ui_build_window(AtxUi *ui) {
     gtk_label_set_ellipsize(GTK_LABEL(ui->status_right), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(ui->status_right),
                                 "dim-label");
+    ui->status_atfind = gtk_label_new("atfind: scan");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->status_atfind),
+                                "dim-label");
+    gtk_widget_set_tooltip_text(
+        ui->status_atfind, "ATLAS constellation status and search backend");
     ui->status_spinner = gtk_spinner_new();
     gtk_widget_set_no_show_all(ui->status_spinner, TRUE);
     gtk_widget_set_visible(ui->status_spinner, FALSE);
@@ -6821,6 +7301,7 @@ static void ui_build_window(AtxUi *ui) {
     gtk_box_pack_start(GTK_BOX(status), ui->status_spinner, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), ui->status_left, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), ui->status_right, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(status), ui->status_atfind, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(vbox), status, FALSE, FALSE, 0);
 
     atx_file_view_set_icon_size(ATX_FILE_VIEW(ui->view), ui->cfg.icon_size);
@@ -6833,6 +7314,7 @@ static void ui_build_window(AtxUi *ui) {
     gtk_widget_show_all(ui->window);
     gtk_widget_set_visible(ui->loc_entry, FALSE);
     ui_update_blur_region(ui);
+    ui_update_atfind_indicator(ui);
 }
 
 
@@ -6842,6 +7324,9 @@ static void ui_runtime_stop(AtxUi *ui) {
     ui->scan_gen++;
     ui->preview_gen++;
     ui->fullscreen_gen++;
+    ui->paste_gen++;
+    ui->paste_busy = false;
+    ui_search_stop(ui, false);
     if (ui->status_idle) {
         g_source_remove(ui->status_idle);
         ui->status_idle = 0;
@@ -6867,6 +7352,7 @@ static void ui_runtime_stop(AtxUi *ui) {
     ui->status_spinner = NULL;
     ui->status_left = NULL;
     ui->status_right = NULL;
+    ui->status_atfind = NULL;
     ui->term_revealer = NULL;
     ui->term_holder = NULL;
     ui->term_widget = NULL;
@@ -6899,6 +7385,9 @@ static void ui_cleanup(AtxUi *ui) {
     g_clear_object(&ui->preview_hand_cursor);
     g_clear_pointer(&ui->ctx_target, g_free);
     g_clear_pointer(&ui->pending_select_path, g_free);
+    g_clear_pointer(&ui->search_query, g_free);
+    g_clear_pointer(&ui->search_root, g_free);
+    g_clear_object(&ui->search_cancel);
     atx_pin_free(&ui->pins);
     atx_fav_free(&ui->fav);
     atx_recent_free(&ui->recent);

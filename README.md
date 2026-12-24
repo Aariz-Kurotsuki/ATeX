@@ -49,7 +49,8 @@ breadcrumb address bar (click any blank part of the bar, or `Ctrl+L`, to edit
 the path with directory suggestions under the entry; Tab completes, Up/Down
 selects, Enter opens) and search box (`Ctrl+F`); a command bar with New,
 Cut/Copy/Paste, Rename, Delete, Sort, View, Filter, a Hidden toggle (also in
-Filter as "Show hidden files"), an overflow menu and a Details button; and a
+Filter as "Show hidden files"), an embedded Terminal toggle, an overflow menu
+and a Details button; and a
 grouped sidebar (Main Menu with XDG folders and bookmarks, then This PC with
 Home for the complete home folder, root, mounts, Trash, and External storage /
 Other devices / Network slots listing removable and gvfs mounts when present;
@@ -64,7 +65,10 @@ description add/edit/remove, and Remove from Sidebar; hidden entries persist
 and More >
 Reset Sidebar restores the defaults. The arrangement persists in
 `$XDG_DATA_HOME/atex/sidebar.tsv`. Also inline rename (`F2`), New folder
-(`Ctrl+Shift+N`), Cut/Copy/Paste (`Ctrl+X/C/V`) with conflict choices,
+(`Ctrl+Shift+N`), Cut/Copy/Paste (`Ctrl+X/C/V`) with an asynchronous
+preflight preview in the conflict dialog (conflict count, item/file/folder
+totals, total size, free space and destination before choosing Skip, Keep
+both, Replace or Merge),
 Delete-to-Trash (`Delete`) and permanent delete (`Shift+Delete`), type-ahead
 selection, multi-select, context menus, inline error dialogs, and a status
 bar with item/selection totals. Right-clicking empty space offers View,
@@ -137,8 +141,15 @@ in ATEX with name, modified time and location; both sections collapse via
 their header chevrons, open on double-click, and have a context menu to
 remove entries or clear Recent. Favorites and Recent live in
 `$XDG_DATA_HOME/atex/favorites.tsv` and `$XDG_DATA_HOME/atex/recent.tsv`.
-Pins live in `$XDG_DATA_HOME/atex/pins.tsv`. Typing in search
-searches the whole folder. Add, edit or remove a description from any item's
+Pins live in `$XDG_DATA_HOME/atex/pins.tsv`. Typing in search filters the
+current folder immediately (atfind-compatible smart-case name matching);
+pressing Enter runs a bounded, cancellable recursive search from the current
+folder, streaming up to 500 results into the view using atfind when an index
+is present and the direct scan otherwise. Search runs on a worker thread, shows
+the query count and backend in the status bar, and Esc (or clearing the field)
+returns to the folder. The status bar also shows the constellation indicator
+(`atfind: index` or `atfind: scan`) alongside the published ATEX status file.
+Add, edit or remove a description from any item's
 context menu, up to 160 characters. Descriptions live in
 `$XDG_DATA_HOME/atex/descriptions.tsv` and follow renames, moves and deletes
 made in the UI.
