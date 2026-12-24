@@ -307,8 +307,10 @@ static void ui_terminal_destroy(AtxUi *ui) {
     ui->term_widget = NULL;
     ui->terminal = NULL;
     if (tw) gtk_widget_destroy(tw);
-    if (ui->term_revealer)
+    if (ui->term_revealer) {
         gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), FALSE);
+        gtk_widget_set_visible(ui->term_revealer, FALSE);
+    }
 }
 
 static void ui_terminal_exited(AtxTerminal *term, int status, gpointer data) {
@@ -7325,10 +7327,10 @@ static void ui_build_window(AtxUi *ui) {
                                      GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
     gtk_revealer_set_transition_duration(GTK_REVEALER(ui->term_revealer), 140);
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), FALSE);
-    gtk_widget_set_size_request(ui->term_revealer, -1, 230);
     GtkWidget *term_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_style_context_add_class(gtk_widget_get_style_context(term_panel),
                                 "atex-terminal-panel");
+    gtk_widget_set_size_request(term_panel, -1, 230);
     gtk_widget_set_vexpand(term_panel, TRUE);
     GtkWidget *term_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(term_header),
@@ -7356,7 +7358,9 @@ static void ui_build_window(AtxUi *ui) {
     ui->term_holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(ui->term_holder, TRUE);
     gtk_box_pack_start(GTK_BOX(term_panel), ui->term_holder, TRUE, TRUE, 0);
+    gtk_widget_show_all(term_panel);
     gtk_container_add(GTK_CONTAINER(ui->term_revealer), term_panel);
+    gtk_widget_set_no_show_all(ui->term_revealer, TRUE);
     gtk_box_pack_start(GTK_BOX(vbox), ui->term_revealer, FALSE, FALSE, 0);
 
     /* Status bar */
