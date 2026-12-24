@@ -250,7 +250,15 @@ static void test_config(const char *tmp) {
     CHECK(cfg.show_hidden == false);
     CHECK(cfg.sort_key == ATX_SORT_NAME);
     CHECK(cfg.sort_descending == false);
-    CHECK(cfg.view == ATX_VIEW_DETAILS);
+    CHECK(cfg.view == ATX_VIEW_GRID);
+    CHECK(cfg.icon_size == 88);
+    CHECK(cfg.density == ATX_DENSITY_NORMAL);
+    CHECK(cfg.sidebar_width == 214);
+    CHECK_STR(cfg.theme, "system");
+    CHECK_STR(cfg.color_bg, "");
+    CHECK_STR(cfg.color_accent, "");
+    CHECK(cfg.header_transparency == 0);
+    CHECK(cfg.header_blur == false);
     CHECK(cfg.confirm_delete == true);
     CHECK(cfg.follow_symlinks == false);
     CHECK(cfg.durable_copies == false);
@@ -271,6 +279,20 @@ static void test_config(const char *tmp) {
         "sort = size\n"
         "sort_descending = 1\n"
         "view = \"grid\"\n"
+        "icon_size = 104\n"
+        "density = comfortable\n"
+        "sidebar_width = 300\n"
+        "theme = custom\n"
+        "color_bg = #AbCdEf\n"
+        "color_surface = \"123456\"\n"
+        "color_sidebar = not-a-color\n"
+        "color_header = #112233\n"
+        "color_text = #445566\n"
+        "color_accent = #778899\n"
+        "color_selection_text = #ffffff\n"
+        "color_border = #aabbcc\n"
+        "header_transparency = 95\n"
+        "header_blur = yes\n"
         "confirm_delete = no\n"
         "follow_symlinks = true\n"
         "durable_copies = on\n"
@@ -283,6 +305,20 @@ static void test_config(const char *tmp) {
     CHECK(cfg.sort_key == ATX_SORT_SIZE);
     CHECK(cfg.sort_descending == true);
     CHECK(cfg.view == ATX_VIEW_GRID);
+    CHECK(cfg.icon_size == 104);
+    CHECK(cfg.density == ATX_DENSITY_COMFORTABLE);
+    CHECK(cfg.sidebar_width == 300);
+    CHECK_STR(cfg.theme, "custom");
+    CHECK_STR(cfg.color_bg, "#abcdef");
+    CHECK_STR(cfg.color_surface, "#123456");
+    CHECK_STR(cfg.color_sidebar, "#e2e7ee"); /* invalid value -> fallback */
+    CHECK_STR(cfg.color_header, "#112233");
+    CHECK_STR(cfg.color_text, "#445566");
+    CHECK_STR(cfg.color_accent, "#778899");
+    CHECK_STR(cfg.color_selection_text, "#ffffff");
+    CHECK_STR(cfg.color_border, "#aabbcc");
+    CHECK(cfg.header_transparency == 80);
+    CHECK(cfg.header_blur == true);
     CHECK(cfg.confirm_delete == false);
     CHECK(cfg.follow_symlinks == true);
     CHECK(cfg.durable_copies == true);
@@ -295,6 +331,73 @@ static void test_config(const char *tmp) {
     CHECK(cfg.view == ATX_VIEW_LIST);
     CHECK(cfg.sort_key == ATX_SORT_NAME);
     CHECK(cfg.show_hidden == false);
+    CHECK(cfg.icon_size == 88);
+    CHECK(cfg.density == ATX_DENSITY_NORMAL);
+    CHECK(cfg.sidebar_width == 214);
+    CHECK_STR(cfg.theme, "system");
+    CHECK_STR(cfg.color_bg, "");
+
+    /* Preset names canonicalize colors; invalid values are ignored. */
+    const char *conf3 =
+        "theme = NORD\n"
+        "color_bg = #000000\n"
+        "density = spacious\n"
+        "sidebar_width = 9999\n";
+    CHECK(atx_write_file_atomic(path, conf3, strlen(conf3), &err) == 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK_STR(cfg.theme, "nord");
+    CHECK_STR(cfg.color_bg, "#2e3440");
+    CHECK_STR(cfg.color_accent, "#88c0d0");
+    CHECK(cfg.density == ATX_DENSITY_COMFORTABLE);
+    CHECK(cfg.sidebar_width == 400);
+
+    const char *conf4 = "theme = bogus\ncolor_bg = #ffffff\n";
+    CHECK(atx_write_file_atomic(path, conf4, strlen(conf4), &err) == 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK_STR(cfg.theme, "system");
+    CHECK_STR(cfg.color_bg, "");
+
+    cfg.icon_size = 72;
+    cfg.view = ATX_VIEW_DETAILS;
+    CHECK(atx_config_save(&cfg, &dirs, &err) == 0);
+    CHECK(atx_config_save(&cfg, NULL, &err) != 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK(cfg.icon_size == 72);
+    CHECK(cfg.view == ATX_VIEW_DETAILS);
+    CHECK(cfg.density == ATX_DENSITY_NORMAL);
+    CHECK(cfg.sidebar_width == 214);
+    CHECK_STR(cfg.theme, "system");
+    CHECK(cfg.header_transparency == 0);
+    CHECK(cfg.header_blur == false);
+    CHECK(cfg.watch == true);
+
+    snprintf(cfg.theme, sizeof cfg.theme, "%s", "custom");
+    strcpy(cfg.color_bg, "#101010");
+    strcpy(cfg.color_surface, "#202020");
+    strcpy(cfg.color_sidebar, "#303030");
+    strcpy(cfg.color_header, "#404040");
+    strcpy(cfg.color_text, "#f0f0f0");
+    strcpy(cfg.color_accent, "#00aaff");
+    strcpy(cfg.color_selection_text, "#ffffff");
+    strcpy(cfg.color_border, "#505050");
+    cfg.density = ATX_DENSITY_COMPACT;
+    cfg.sidebar_width = 180;
+    cfg.header_transparency = 45;
+    cfg.header_blur = true;
+    CHECK(atx_config_save(&cfg, &dirs, &err) == 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK_STR(cfg.theme, "custom");
+    CHECK_STR(cfg.color_bg, "#101010");
+    CHECK_STR(cfg.color_border, "#505050");
+    CHECK(cfg.density == ATX_DENSITY_COMPACT);
+    CHECK(cfg.sidebar_width == 180);
+    CHECK(cfg.header_transparency == 45);
+    CHECK(cfg.header_blur == true);
+    const char *conf5 = "header_transparency = -4\nheader_blur = no\n";
+    CHECK(atx_write_file_atomic(path, conf5, strlen(conf5), &err) == 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK(cfg.header_transparency == 0);
+    CHECK(cfg.header_blur == false);
 
     atx_dirs_free(&dirs);
 }

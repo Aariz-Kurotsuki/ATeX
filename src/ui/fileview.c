@@ -1,0 +1,2426 @@
+#define _DEFAULT_SOURCE
+#include "ui/fileview.h"
+
+#include <math.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#include "model/desc.h"
+#include "model/favrecent.h"
+#include "model/foldericons.h"
+#include "model/pins.h"
+#include "query/query.h"
+
+typedef struct {
+    char *path;
+    char *name;
+    char *location;
+    char *date;
+    bool is_dir;
+} ViewExtraItem;
+
+typedef struct {
+    ViewExtraItem *items;
+    size_t count;
+} ViewExtraList;
+
+struct _AtxFileView {
+    GtkBox parent_instance;
+
+    GtkWidget *header;
+    GtkWidget *scrolled;
+    GtkWidget *overlay;
+    GtkWidget *canvas;
+    GtkWidget *rename_entry;
+
+    AtxDirListing listing;
+    bool has_listing;
+    char *listing_path;
+
+    size_t *visible;
+    size_t nvis;
+
+    GHashTable *selected; /* basenames */
+    char *focus_name;
+    long anchor; /* visible index, -1 none */
+
+    AtxViewMode mode;
+    int icon_size; /* grid icon size in pixels; 48..128, default 88 */
+    AtxDensity density;
+    AtxSortKey sort_key;
+    bool sort_desc;
+    char *filter;
+
+    PangoLayout *layout;
+    PangoLayout *layout_small;
+    PangoLayout *layout_title;
+    bool quick_access;
+    AtxDescriptionStore *descs;
+    AtxPinStore *pins;
+    AtxFavoriteStore *favorites;
+    AtxRecentStore *recent;
+    char *home_dir;
+    ViewExtraList fav_list;
+    ViewExtraList rec_list;
+    int extra_hover_section; /* -1 none, 0 favorites, 1 recent */
+    long extra_hover_idx;
+    int extra_sel_section;
+    long extra_sel_idx;
+    bool fav_collapsed;
+    bool recent_collapsed;
+    GHashTable *icons;
+    GtkIconTheme *icon_theme;
+
+    bool renaming;
+    char *rename_old_path;
+
+    char typeahead[64];
+    size_t typeahead_len;
+    gint64 typeahead_time;
+
+    int last_width;
+    int last_height;
+
+    /* Hover highlight animation (timer only runs while fading). */
+    long hover_idx; /* visible index under pointer, -1 none */
+    double hover_a; /* 0..1 current fade-in amount */
+    bool hover_prev_valid;
+    double hover_prev_a;
+    int hover_prev_x, hover_prev_y, hover_prev_w, hover_prev_h;
+    gint64 hover_last; /* monotonic time of last animation step */
+    guint hover_timer; /* 0 when idle */
+
+    /* Drag source state: start dragging a folder after a small threshold. */
+    bool press_valid;
+    bool dragging;
+    double press_x, press_y;
+    char *drag_path;
+};
+
+enum {
+    SIG_ACTIVATE,
+    SIG_SELECTION_CHANGED,
+    SIG_SORT_CHANGED,
+    SIG_CONTEXT_MENU,
+    SIG_RENAME_COMMITTED,
+    SIG_PIN_CLICKED,
+    SIG_EXTRA_CONTEXT_MENU,
+    N_SIGNALS
+};
+static guint signals[N_SIGNALS];
+
+G_DEFINE_TYPE(AtxFileView, atx_file_view, GTK_TYPE_BOX)
+
+#define ROW_H 26
+#define LIST_ROW_H 24
+#define HEADER_H 28
+#define QA_HEADER_H 44
+#define QA_TILE_H 88
+#define QA_TILE_MIN_W 300
+#define QA_ICON 72
+#define QA_SECT_HDR_H 38
+#define QA_EXTRA_ROW_H 34
+#define QA_SECT_EMPTY_H 28
+#define HOVER_FADE_IN_S 0.15
+#define HOVER_FADE_OUT_S 0.12
+
+#define GRID_ICON_DEFAULT 88
+#define GRID_ICON_MIN 48
+#define GRID_ICON_MAX 128
+
+static int view_icon_size(const AtxFileView *v) {
+    if (!v || v->icon_size < GRID_ICON_MIN || v->icon_size > GRID_ICON_MAX)
+        return GRID_ICON_DEFAULT;
+    return v->icon_size;
+}
+
+static int view_cell_w(const AtxFileView *v) {
+    int extra = 96;
+    if (v && v->density == ATX_DENSITY_COMPACT) extra = 84;
+    else if (v && v->density == ATX_DENSITY_COMFORTABLE) extra = 112;
+    return view_icon_size(v) + extra;
+}
+
+static int view_cell_h(const AtxFileView *v) {
+    int extra = 76;
+    if (v && v->density == ATX_DENSITY_COMPACT) extra = 64;
+    else if (v && v->density == ATX_DENSITY_COMFORTABLE) extra = 94;
+    return view_icon_size(v) + extra;
+}
+
+static void view_update_layout(AtxFileView *v, bool redraw);
+static void view_update_header(AtxFileView *v);
+
+static char view_mime_path[] = "application/x-atex-path";
+static char view_mime_text[] = "text/plain;charset=utf-8";
+static GtkTargetEntry view_drag_targets[] = {
+    {view_mime_path, 0, 0},
+    {view_mime_text, 0, 1},
+};
+
+static char *safe_utf8(const char *s) {
+    if (!s) return g_strdup("");
+    if (g_utf8_validate(s, -1, NULL)) return g_strdup(s);
+    return g_utf8_make_valid(s, -1);
+}
+
+static void rgba_lookup(GtkWidget *w, const char *name, GdkRGBA *fallback,
+                        GdkRGBA *out) {
+    GtkStyleContext *sc = gtk_widget_get_style_context(w);
+    if (!gtk_style_context_lookup_color(sc, name, out)) *out = *fallback;
+}
+
+/* Prefer the ATEX palette defined by the UI stylesheet; fall back to the GTK
+ * theme color with the supplied hard-coded default. */
+static void atex_lookup(GtkWidget *w, const char *atex_name,
+                        const char *theme_name, const GdkRGBA *fallback,
+                        GdkRGBA *out) {
+    GtkStyleContext *sc = gtk_widget_get_style_context(w);
+    if (gtk_style_context_lookup_color(sc, atex_name, out)) return;
+    GdkRGBA fb = *fallback;
+    rgba_lookup(w, theme_name, &fb, out);
+}
+
+static void set_source_rgba(cairo_t *cr, const GdkRGBA *c) {
+    cairo_set_source_rgba(cr, c->red, c->green, c->blue, c->alpha);
+}
+
+static void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
+                         double r) {
+    if (r > w / 2.0) r = w / 2.0;
+    if (r > h / 2.0) r = h / 2.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2.0, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2.0);
+    cairo_arc(cr, x + r, y + h - r, r, M_PI / 2.0, M_PI);
+    cairo_arc(cr, x + r, y + r, r, M_PI, 3.0 * M_PI / 2.0);
+    cairo_close_path(cr);
+}
+
+/* Draw a soft, rounded hover card: translucent accent gradient, thin rim and a
+ * faint outer glow. alpha scales the whole card for fade in/out. */
+static void draw_hover_card(cairo_t *cr, double x, double y, double w, double h,
+                            const GdkRGBA *accent, double alpha) {
+    if (alpha <= 0.001 || w <= 1 || h <= 1) return;
+    const double r = 10.0;
+    /* outer glow */
+    rounded_rect(cr, x - 0.5, y - 0.5, w + 1.0, h + 1.0, r + 0.5);
+    cairo_set_source_rgba(cr, accent->red, accent->green, accent->blue,
+                          0.10 * alpha);
+    cairo_set_line_width(cr, 3.0);
+    cairo_stroke(cr);
+    /* gradient fill */
+    cairo_pattern_t *pat = cairo_pattern_create_linear(0, y, 0, y + h);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, accent->red, accent->green,
+                                      accent->blue, 0.17 * alpha);
+    cairo_pattern_add_color_stop_rgba(pat, 0.55, accent->red, accent->green,
+                                      accent->blue, 0.10 * alpha);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, accent->red, accent->green,
+                                      accent->blue, 0.06 * alpha);
+    rounded_rect(cr, x, y, w, h, r);
+    cairo_set_source(cr, pat);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+    /* rim */
+    rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r);
+    cairo_set_source_rgba(cr, accent->red, accent->green, accent->blue,
+                          0.34 * alpha);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+}
+
+/* Home quick-access layout: reference-style horizontal tiles under a
+ * "Quick access" heading. Only active while no search filter is typed. */
+static bool view_is_quick_tiles(const AtxFileView *v) {
+    return v && v->quick_access && v->mode == ATX_VIEW_GRID &&
+           !(v->filter && v->filter[0]);
+}
+
+static int qa_cols(const AtxFileView *v, int width) {
+    (void)v;
+    int cols = width / QA_TILE_MIN_W;
+    if (cols < 1) cols = 1;
+    return cols;
+}
+
+static int qa_tile_w(AtxFileView *v, int width) {
+    int cols = qa_cols(v, width);
+    int tw = width / cols;
+    if (tw < 1) tw = QA_TILE_MIN_W;
+    return tw;
+}
+
+typedef struct {
+    int fav_top, fav_body;
+    int recent_top, recent_body;
+    int total;
+} QaGeom;
+
+static int qa_section_height(const AtxFileView *v, size_t count,
+                             bool collapsed) {
+    (void)v;
+    if (collapsed) return QA_SECT_HDR_H;
+    if (count == 0) return QA_SECT_HDR_H + QA_SECT_EMPTY_H;
+    return QA_SECT_HDR_H + (int)count * QA_EXTRA_ROW_H + 8;
+}
+
+static void qa_geometry(const AtxFileView *v, int width, QaGeom *g) {
+    int cols = qa_cols(v, width);
+    size_t rows = 0;
+    if (v->quick_access && v->mode == ATX_VIEW_GRID && v->nvis > 0)
+        rows = (v->nvis + (size_t)cols - 1) / (size_t)cols;
+    int top = QA_HEADER_H + (int)rows * QA_TILE_H + (rows ? 6 : 40);
+    g->fav_top = top;
+    g->fav_body = top + QA_SECT_HDR_H;
+    g->recent_top = g->fav_top +
+                    qa_section_height(v, v->fav_list.count,
+                                      v->fav_collapsed);
+    g->recent_body = g->recent_top + QA_SECT_HDR_H;
+    g->total = g->recent_top +
+               qa_section_height(v, v->rec_list.count,
+                                 v->recent_collapsed) +
+               12;
+}
+
+static void view_extra_list_free(ViewExtraList *l) {
+    if (!l) return;
+    for (size_t i = 0; i < l->count; i++) {
+        g_free(l->items[i].path);
+        g_free(l->items[i].name);
+        g_free(l->items[i].location);
+        g_free(l->items[i].date);
+    }
+    g_free(l->items);
+    l->items = NULL;
+    l->count = 0;
+}
+
+static void view_extra_add(ViewExtraList *l, const char *path,
+                           const char *home) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return;
+    ViewExtraItem *ni =
+        g_renew(ViewExtraItem, l->items, l->count + 1);
+    if (!ni) return;
+    l->items = ni;
+    ViewExtraItem *it = &l->items[l->count];
+    memset(it, 0, sizeof *it);
+    it->path = g_strdup(path);
+    const char *base = strrchr(path, '/');
+    base = (base && base[1]) ? base + 1 : path;
+    it->name = g_strdup(base);
+    it->is_dir = S_ISDIR(st.st_mode);
+    char *dir = g_path_get_dirname(path);
+    if (home && home[0] && dir) {
+        size_t hl = strlen(home);
+        if (strcmp(dir, home) == 0) {
+            it->location = g_strdup("Home");
+        } else if (strncmp(dir, home, hl) == 0 && dir[hl] == '/') {
+            it->location = g_strdup_printf("Home%s", dir + hl);
+        } else {
+            it->location = g_strdup(dir);
+        }
+    } else {
+        it->location = g_strdup(dir ? dir : "");
+    }
+    g_free(dir);
+    char date[64] = "";
+    struct tm tm;
+    time_t t = (time_t)st.st_mtime;
+    if (localtime_r(&t, &tm))
+        strftime(date, sizeof date, "%m/%d/%Y %I:%M %p", &tm);
+    it->date = g_strdup(date);
+    l->count++;
+}
+
+static void view_rebuild_extras(AtxFileView *v) {
+    if (!v) return;
+    view_extra_list_free(&v->fav_list);
+    view_extra_list_free(&v->rec_list);
+    if (!v->quick_access) return;
+    if (v->favorites) {
+        for (size_t i = 0; i < v->favorites->count; i++)
+            view_extra_add(&v->fav_list, v->favorites->paths[i], v->home_dir);
+    }
+    if (v->recent) {
+        for (size_t i = 0; i < v->recent->count; i++)
+            view_extra_add(&v->rec_list, v->recent->paths[i], v->home_dir);
+    }
+}
+
+static void view_extras_changed(AtxFileView *v) {
+    if (!v) return;
+    view_rebuild_extras(v);
+    if (v->extra_hover_section > 0 ||
+        (v->extra_hover_section == 0 && v->extra_hover_idx >= 0)) {
+        v->extra_hover_section = -1;
+        v->extra_hover_idx = -1;
+    }
+    if (v->extra_sel_section >= 0) {
+        v->extra_sel_section = -1;
+        v->extra_sel_idx = -1;
+    }
+    if (view_is_quick_tiles(v)) view_update_layout(v, true);
+    else if (v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
+static int view_cols(AtxFileView *v, int width) {
+    if (view_is_quick_tiles(v)) return qa_cols(v, width);
+    if (v->mode != ATX_VIEW_GRID) return 1;
+    int cols = width / view_cell_w(v);
+    if (cols < 1) cols = 1;
+    return cols;
+}
+
+static int view_row_height(AtxFileView *v) {
+    if (view_is_quick_tiles(v)) return QA_TILE_H;
+    if (v->mode == ATX_VIEW_GRID) return view_cell_h(v);
+    int base = v->mode == ATX_VIEW_LIST ? LIST_ROW_H : ROW_H;
+    if (v->density == ATX_DENSITY_COMPACT) return base - 3;
+    if (v->density == ATX_DENSITY_COMFORTABLE) return base + 7;
+    return base;
+}
+
+static void view_entry_rect(AtxFileView *v, size_t vis_idx, int width,
+                            int *x, int *y, int *w, int *h) {
+    if (view_is_quick_tiles(v)) {
+        int cols = qa_cols(v, width);
+        int tw = qa_tile_w(v, width);
+        size_t row = vis_idx / (size_t)cols;
+        size_t col = vis_idx % (size_t)cols;
+        *x = (int)col * tw;
+        *y = QA_HEADER_H + (int)row * QA_TILE_H;
+        *w = tw;
+        *h = QA_TILE_H;
+    } else if (v->mode == ATX_VIEW_GRID) {
+        int cols = view_cols(v, width);
+        size_t row = vis_idx / (size_t)cols;
+        size_t col = vis_idx % (size_t)cols;
+        *x = (int)col * view_cell_w(v);
+        *y = (int)row * view_cell_h(v);
+        *w = view_cell_w(v);
+        *h = view_cell_h(v);
+    } else {
+        *x = 0;
+        *y = (int)vis_idx * view_row_height(v);
+        *w = width;
+        *h = view_row_height(v);
+    }
+}
+
+static void view_columns(AtxFileView *v, int width, int *name_w, int *desc_x,
+                         int *mod_x, int *type_x, int *size_x) {
+    (void)v;
+    int desc_w = 180, mod_w = 140, type_w = 100, size_w = 90;
+    int fixed = desc_w + mod_w + type_w + size_w;
+    int nw = width - fixed - 8;
+    if (nw < 120) nw = 120;
+    *name_w = nw;
+    *desc_x = nw + 8;
+    *mod_x = *desc_x + desc_w;
+    *type_x = *mod_x + mod_w;
+    *size_x = *type_x + type_w;
+}
+
+static bool name_is_selected(AtxFileView *v, const char *name) {
+    return v->selected && g_hash_table_contains(v->selected, name);
+}
+
+static void view_set_focus_visible(AtxFileView *v, long vis_idx, bool extend,
+                                   bool keep_anchor) {
+    if (vis_idx < 0 || (size_t)vis_idx >= v->nvis) return;
+    const AtxEntry *e = &v->listing.entries[v->visible[vis_idx]];
+    if (!extend) {
+        g_hash_table_remove_all(v->selected);
+        g_hash_table_add(v->selected, g_strdup(e->name));
+        v->anchor = vis_idx;
+    } else {
+        long a = v->anchor;
+        if (a < 0 || (size_t)a >= v->nvis) a = vis_idx;
+        if (!keep_anchor) v->anchor = a;
+        long lo = a < vis_idx ? a : vis_idx;
+        long hi = a > vis_idx ? a : vis_idx;
+        g_hash_table_remove_all(v->selected);
+        for (long i = lo; i <= hi; i++) {
+            const AtxEntry *x = &v->listing.entries[v->visible[i]];
+            g_hash_table_add(v->selected, g_strdup(x->name));
+        }
+    }
+    g_free(v->focus_name);
+    v->focus_name = g_strdup(e->name);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+    if (v->last_width > 0) {
+        int x, y, w, h;
+        view_entry_rect(v, (size_t)vis_idx, v->last_width, &x, &y, &w, &h);
+        GtkAdjustment *adj =
+            gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scrolled));
+        if (adj) {
+            double val = gtk_adjustment_get_value(adj);
+            double page = gtk_adjustment_get_page_size(adj);
+            if (y < val) gtk_adjustment_set_value(adj, y);
+            else if (y + h > val + page)
+                gtk_adjustment_set_value(adj, y + h - page);
+        }
+    }
+    gtk_widget_queue_draw(v->canvas);
+}
+
+static void view_scroll_to_index(AtxFileView *v, long vis_idx) {
+    if (v->last_width <= 0 || vis_idx < 0) return;
+    int x, y, w, h;
+    view_entry_rect(v, (size_t)vis_idx, v->last_width, &x, &y, &w, &h);
+    GtkAdjustment *adj =
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scrolled));
+    if (!adj) return;
+    double val = gtk_adjustment_get_value(adj);
+    double page = gtk_adjustment_get_page_size(adj);
+    if (y < val) gtk_adjustment_set_value(adj, y);
+    else if (y + h > val + page) gtk_adjustment_set_value(adj, y + h - page);
+}
+
+static int main_folder_rank(const char *name) {
+    static const char *names[] = {"Desktop", "Downloads", "Documents",
+                                  "Pictures", "Music",    "Videos"};
+    if (!name) return -1;
+    for (int i = 0; i < 6; i++) {
+        if (strcmp(name, names[i]) == 0) return i;
+    }
+    return -1;
+}
+
+static void rebuild_visible(AtxFileView *v) {
+    free(v->visible);
+    v->visible = NULL;
+    v->nvis = 0;
+    if (!v->has_listing || v->listing.count == 0) return;
+    v->visible = malloc(v->listing.count * sizeof *v->visible);
+    if (!v->visible) return;
+    bool filtering = v->filter && v->filter[0];
+    if (v->quick_access && !filtering && v->pins) {
+        /* Quick access shows precisely the pinned folders from the store,
+         * in store order. Pins outside the current listing are skipped. */
+        for (size_t pi = 0; pi < v->pins->count; pi++) {
+            const char *pp = v->pins->paths[pi];
+            if (!pp || !pp[0]) continue;
+            const char *slash = strrchr(pp, '/');
+            if (!slash) continue;
+            const char *base = slash + 1;
+            if (!base[0]) continue;
+            /* Parent must match the listing path. */
+            size_t plen = (size_t)(slash - pp);
+            size_t llen = v->listing_path ? strlen(v->listing_path) : 0;
+            bool parent_ok = false;
+            if (plen == 0 && llen == 1 && v->listing_path[0] == '/')
+                parent_ok = true;
+            else if (llen > 0 && plen == llen &&
+                     strncmp(pp, v->listing_path, llen) == 0)
+                parent_ok = true;
+            if (!parent_ok) continue;
+            for (size_t i = 0; i < v->listing.count; i++) {
+                if (strcmp(v->listing.entries[i].name, base) == 0) {
+                    bool dup = false;
+                    for (size_t k = 0; k < v->nvis; k++)
+                        if (v->visible[k] == i) dup = true;
+                    if (!dup) v->visible[v->nvis++] = i;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (v->quick_access && !filtering) {
+        /* Fallback without a pin store: only the main folders, in the
+         * reference Quick access order for the default sort. */
+        if (v->sort_key == ATX_SORT_NAME && !v->sort_desc) {
+            for (int rank = 0; rank < 6; rank++) {
+                for (size_t i = 0; i < v->listing.count; i++) {
+                    if (main_folder_rank(v->listing.entries[i].name) == rank) {
+                        v->visible[v->nvis++] = i;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < v->listing.count; i++) {
+                if (main_folder_rank(v->listing.entries[i].name) >= 0)
+                    v->visible[v->nvis++] = i;
+            }
+        }
+        return;
+    }
+    for (size_t i = 0; i < v->listing.count; i++) {
+        const AtxEntry *e = &v->listing.entries[i];
+        if (!filtering ||
+            atx_query_match_name(e->name, v->filter, false)) {
+            v->visible[v->nvis++] = i;
+        }
+    }
+}
+
+static void prune_selection(AtxFileView *v) {
+    if (!v->selected) return;
+    GHashTableIter it;
+    gpointer key;
+    g_hash_table_iter_init(&it, v->selected);
+    while (g_hash_table_iter_next(&it, &key, NULL)) {
+        const char *name = key;
+        bool found = false;
+        for (size_t i = 0; i < v->nvis; i++) {
+            if (strcmp(v->listing.entries[v->visible[i]].name, name) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) g_hash_table_iter_remove(&it);
+    }
+    if (v->focus_name) {
+        bool found = false;
+        for (size_t i = 0; i < v->nvis; i++) {
+            if (strcmp(v->listing.entries[v->visible[i]].name,
+                       v->focus_name) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            g_free(v->focus_name);
+            v->focus_name = NULL;
+        }
+    }
+}
+
+static void view_update_layout(AtxFileView *v, bool redraw) {
+    if (!v->canvas) return;
+    int width = v->last_width > 0 ? v->last_width : view_cell_w(v) * 4;
+    int rows_h;
+    if (view_is_quick_tiles(v)) {
+        QaGeom g;
+        qa_geometry(v, width, &g);
+        rows_h = g.total;
+    } else if (v->mode == ATX_VIEW_GRID) {
+        int cols = view_cols(v, width);
+        size_t rows = v->nvis == 0 ? 0 : (v->nvis + (size_t)cols - 1) / (size_t)cols;
+        rows_h = (int)rows * view_cell_h(v) + 8;
+    } else {
+        rows_h = (int)v->nvis * view_row_height(v);
+    }
+    if (rows_h < 1) rows_h = 1;
+    if (rows_h != v->last_height) {
+        v->last_height = rows_h;
+        gtk_widget_set_size_request(v->canvas, -1, rows_h);
+    }
+    gtk_widget_set_visible(v->header, v->mode == ATX_VIEW_DETAILS ||
+                                         v->mode == ATX_VIEW_LIST);
+    view_update_header(v);
+    if (redraw) gtk_widget_queue_draw(v->canvas);
+}
+
+static void format_size(uint64_t bytes, char *buf, size_t n) {
+    if (bytes < 1024) {
+        snprintf(buf, n, "%llu B", (unsigned long long)bytes);
+        return;
+    }
+    static const char *units[] = {"KB", "MB", "GB", "TB", "PB"};
+    double v = (double)bytes / 1024.0;
+    size_t u = 0;
+    while (v >= 1024.0 && u + 1 < sizeof units / sizeof units[0]) {
+        v /= 1024.0;
+        u++;
+    }
+    snprintf(buf, n, "%.1f %s", v, units[u]);
+}
+
+static const char *kind_label(AtxEntryKind kind, bool known) {
+    if (!known) return "File";
+    switch (kind) {
+        case ATX_KIND_DIR: return "File folder";
+        case ATX_KIND_FILE: return "File";
+        case ATX_KIND_SYMLINK: return "Symlink";
+        case ATX_KIND_FIFO: return "Pipe";
+        case ATX_KIND_SOCKET: return "Socket";
+        case ATX_KIND_CHARDEV: return "Character device";
+        case ATX_KIND_BLOCKDEV: return "Block device";
+        default: return "File";
+    }
+}
+
+static const char *icon_name_for(AtxEntryKind kind) {
+    switch (kind) {
+        case ATX_KIND_DIR: return "folder";
+        case ATX_KIND_SYMLINK: return "emblem-symbolic-link";
+        case ATX_KIND_SOCKET:
+        case ATX_KIND_FIFO: return "utilities-terminal";
+        case ATX_KIND_CHARDEV:
+        case ATX_KIND_BLOCKDEV: return "drive-harddisk";
+        default: return "text-x-generic";
+    }
+}
+
+/* Dedicated Adwaita icon for folders matching well-known names, else the
+ * ordinary folder icon. */
+static const char *folder_icon_name(const char *name) {
+    const char *icon = atx_folder_icon_for_name(name);
+    return icon ? icon : "folder";
+}
+
+static const char *entry_icon_name(const AtxEntry *e) {
+    if (!e) return "folder";
+    if (e->kind == ATX_KIND_DIR) return folder_icon_name(e->name);
+    return icon_name_for(e->kind);
+}
+
+static GdkPixbuf *load_icon(AtxFileView *v, const char *name, int size) {
+    if (!v->icon_theme || !name) return NULL;
+    GError *err = NULL;
+    GdkPixbuf *pb = gtk_icon_theme_load_icon(v->icon_theme, name, size,
+                                             GTK_ICON_LOOKUP_FORCE_SIZE, &err);
+    if (err) g_error_free(err);
+    return pb;
+}
+
+static GdkPixbuf *view_icon(AtxFileView *v, AtxEntryKind kind,
+                            const char *icon_name, int size) {
+    if (!v->icon_theme) {
+        /* Prefer the colorful Adwaita set so folder/file icons look the same
+         * even when the desktop theme ships monochrome symbolic icons. */
+        GtkIconTheme *adw = gtk_icon_theme_new();
+        if (adw) {
+            gtk_icon_theme_set_custom_theme(adw, "Adwaita");
+            if (gtk_icon_theme_has_icon(adw, "folder")) {
+                v->icon_theme = adw;
+            } else {
+                g_object_unref(adw);
+            }
+        }
+        if (!v->icon_theme) {
+            v->icon_theme = gtk_icon_theme_get_default();
+            if (v->icon_theme) g_object_ref(v->icon_theme);
+        }
+    }
+    if (!v->icons) v->icons = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, g_object_unref);
+    if (g_hash_table_size(v->icons) > 96) g_hash_table_remove_all(v->icons);
+    const char *name = (icon_name && icon_name[0]) ? icon_name
+                                                   : icon_name_for(kind);
+    char key[128];
+    snprintf(key, sizeof key, "%s-%d", name, size);
+    GdkPixbuf *pb = g_hash_table_lookup(v->icons, key);
+    if (pb) return pb;
+    if (v->icon_theme) {
+        pb = load_icon(v, name, size);
+        if (!pb && kind == ATX_KIND_DIR && strcmp(name, "folder") != 0)
+            pb = load_icon(v, "folder", size);
+        if (!pb && kind == ATX_KIND_FILE)
+            pb = load_icon(v, "unknown", size);
+    }
+    if (pb) g_hash_table_insert(v->icons, g_strdup(key), pb);
+    return pb;
+}
+
+static void draw_fallback_icon(cairo_t *cr, double x, double y, int size,
+                               AtxEntryKind kind) {
+    double s = size;
+    if (kind == ATX_KIND_DIR) {
+        /* Two-tone blue folder, theme-independent. */
+        double bx = x + s * 0.06, by = y + s * 0.12;
+        double bw = s * 0.88, bh = s * 0.74;
+        cairo_set_source_rgb(cr, 0.34, 0.60, 0.88);
+        rounded_rect(cr, bx, by, s * 0.40, s * 0.24, s * 0.07);
+        cairo_fill(cr);
+        rounded_rect(cr, bx, by + s * 0.10, bw, bh - s * 0.10, s * 0.08);
+        cairo_fill(cr);
+        cairo_pattern_t *pat = cairo_pattern_create_linear(
+            0, by + s * 0.22, 0, by + bh);
+        cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.52, 0.76, 0.96);
+        cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.31, 0.58, 0.88);
+        rounded_rect(cr, bx, by + s * 0.22, bw, bh - s * 0.22, s * 0.08);
+        cairo_set_source(cr, pat);
+        cairo_fill(cr);
+        cairo_pattern_destroy(pat);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.16);
+        cairo_set_line_width(cr, s * 0.02);
+        cairo_move_to(cr, bx + s * 0.08, by + s * 0.28);
+        cairo_line_to(cr, bx + bw - s * 0.08, by + s * 0.28);
+        cairo_stroke(cr);
+    } else {
+        cairo_set_source_rgb(cr, 0.92, 0.94, 0.97);
+        cairo_rectangle(cr, x + s * 0.16, y + s * 0.06, s * 0.68, s * 0.86);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.55, 0.60, 0.68);
+        cairo_set_line_width(cr, 1.2);
+        cairo_rectangle(cr, x + s * 0.16, y + s * 0.06, s * 0.68, s * 0.86);
+        cairo_stroke(cr);
+        cairo_move_to(cr, x + s * 0.30, y + s * 0.36);
+        cairo_line_to(cr, x + s * 0.70, y + s * 0.36);
+        cairo_move_to(cr, x + s * 0.30, y + s * 0.54);
+        cairo_line_to(cr, x + s * 0.70, y + s * 0.54);
+        cairo_stroke(cr);
+    }
+}
+
+static void draw_icon(AtxFileView *v, cairo_t *cr, AtxEntryKind kind,
+                      const char *icon_name, double x, double y, int size) {
+    GdkPixbuf *pb = view_icon(v, kind, icon_name, size);
+    if (pb && gdk_pixbuf_get_width(pb) > 0) {
+        cairo_save(cr);
+        cairo_translate(cr, floor(x), floor(y));
+        gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
+        int w = gdk_pixbuf_get_width(pb);
+        int h = gdk_pixbuf_get_height(pb);
+        cairo_rectangle(cr, 0, 0, w, h);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    } else {
+        draw_fallback_icon(cr, x, y, size, kind);
+    }
+}
+
+/* Small pushpin glyph (thumbtack) for pinned quick-access folders. */
+static void draw_pin(cairo_t *cr, double x, double y, double size,
+                     const GdkRGBA *color) {
+    double s = size;
+    cairo_save(cr);
+    cairo_translate(cr, x + s / 2.0, y + s / 2.0);
+    cairo_rotate(cr, M_PI / 4.0);
+    set_source_rgba(cr, color);
+    /* needle */
+    cairo_set_line_width(cr, s * 0.13);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, 0, s * 0.10);
+    cairo_line_to(cr, 0, s * 0.64);
+    cairo_stroke(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    /* tapered body */
+    cairo_move_to(cr, -s * 0.25, -s * 0.30);
+    cairo_line_to(cr, s * 0.25, -s * 0.30);
+    cairo_line_to(cr, s * 0.15, s * 0.12);
+    cairo_line_to(cr, -s * 0.15, s * 0.12);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+    /* top cap */
+    rounded_rect(cr, -s * 0.42, -s * 0.50, s * 0.84, s * 0.22, s * 0.07);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static void view_draw_hover_rect(AtxFileView *v, cairo_t *cr, int x, int y,
+                                 int w, int h, const GdkRGBA *accent,
+                                 double alpha) {
+    if (view_is_quick_tiles(v))
+        draw_hover_card(cr, x + 4, y + 3, w - 8, h - 6, accent, alpha);
+    else if (v->mode == ATX_VIEW_GRID)
+        draw_hover_card(cr, x + 8, y + 6, w - 16, h - 12, accent, alpha);
+    else
+        draw_hover_card(cr, x + 4, y + 2, w - 8, h - 4, accent, alpha);
+}
+
+static void view_draw_quick_header(AtxFileView *v, cairo_t *cr,
+                                   const GdkRGBA *text) {
+    GdkRGBA hc = *text;
+    hc.alpha = 0.80;
+    set_source_rgba(cr, &hc);
+    cairo_set_line_width(cr, 1.7);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_move_to(cr, 18, 20);
+    cairo_line_to(cr, 23, 25);
+    cairo_line_to(cr, 28, 20);
+    cairo_stroke(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+    if (v->layout_title) {
+        pango_layout_set_text(v->layout_title, "Quick access", -1);
+        pango_layout_set_ellipsize(v->layout_title, PANGO_ELLIPSIZE_END);
+        pango_layout_set_single_paragraph_mode(v->layout_title, TRUE);
+        pango_layout_set_width(v->layout_title, -1);
+        GdkRGBA tc = *text;
+        tc.alpha = 0.92;
+        set_source_rgba(cr, &tc);
+        cairo_move_to(cr, 40, 14);
+        pango_cairo_show_layout(cr, v->layout_title);
+    }
+}
+
+static void draw_text(AtxFileView *v, cairo_t *cr, const char *text, double x,
+                      double y, double max_w, const GdkRGBA *color,
+                      bool center) {
+    pango_layout_set_text(v->layout, text, -1);
+    pango_layout_set_ellipsize(v->layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_single_paragraph_mode(v->layout, TRUE);
+    pango_layout_set_width(v->layout,
+                           max_w > 0 ? (int)(max_w * PANGO_SCALE) : -1);
+    PangoRectangle logical;
+    pango_layout_get_pixel_extents(v->layout, NULL, &logical);
+    if (center && max_w > 0) x += (max_w - logical.width) / 2.0;
+    set_source_rgba(cr, color);
+    cairo_move_to(cr, x, y);
+    pango_cairo_show_layout(cr, v->layout);
+}
+
+static void view_hover_timer_stop(AtxFileView *v) {
+    if (v->hover_timer) {
+        g_source_remove(v->hover_timer);
+        v->hover_timer = 0;
+    }
+}
+
+static void view_hover_reset(AtxFileView *v) {
+    view_hover_timer_stop(v);
+    v->hover_idx = -1;
+    v->hover_a = 0.0;
+    v->hover_prev_valid = false;
+    v->hover_prev_a = 0.0;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
+static gboolean view_hover_tick(gpointer data) {
+    AtxFileView *v = data;
+    gint64 now = g_get_monotonic_time();
+    double dt = (double)(now - v->hover_last) / 1e6;
+    v->hover_last = now;
+    if (dt < 0 || dt > 0.1) dt = 0.016;
+    if (v->hover_idx >= 0 && v->hover_a < 1.0) {
+        v->hover_a += dt / HOVER_FADE_IN_S;
+        if (v->hover_a > 1.0) v->hover_a = 1.0;
+    } else if (v->hover_idx < 0) {
+        v->hover_a = 0.0;
+    }
+    if (v->hover_prev_valid) {
+        v->hover_prev_a -= dt / HOVER_FADE_OUT_S;
+        if (v->hover_prev_a <= 0.0) {
+            v->hover_prev_a = 0.0;
+            v->hover_prev_valid = false;
+        }
+    }
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    bool busy = (v->hover_idx >= 0 && v->hover_a < 1.0) ||
+                (v->hover_prev_valid && v->hover_prev_a > 0.0);
+    if (!busy) {
+        v->hover_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void view_hover_kick(AtxFileView *v) {
+    if (v->hover_timer) return;
+    v->hover_last = g_get_monotonic_time();
+    v->hover_timer = g_timeout_add(16, view_hover_tick, v);
+}
+
+/* Move the hover to new_idx (-1 for none), starting a cross-fade. */
+static void view_hover_move(AtxFileView *v, long new_idx) {
+    if (new_idx == v->hover_idx) return;
+    long old_idx = v->hover_idx;
+    double old_a = v->hover_a;
+    bool had_old = old_idx >= 0 && old_idx < (long)v->nvis;
+    /* Snapshot the outgoing cell rectangle before switching. */
+    if (had_old && old_a > 0.001 && v->last_width > 0) {
+        int x, y, w, h;
+        view_entry_rect(v, (size_t)old_idx, v->last_width, &x, &y, &w, &h);
+        v->hover_prev_valid = true;
+        v->hover_prev_x = x;
+        v->hover_prev_y = y;
+        v->hover_prev_w = w;
+        v->hover_prev_h = h;
+        /* If the new cell is also valid, the old fade overlaps the new fade-in;
+         * start the outgoing fade at its current level. */
+        v->hover_prev_a = old_a;
+    } else if (new_idx < 0) {
+        v->hover_prev_valid = false;
+        v->hover_prev_a = 0.0;
+    }
+    v->hover_idx = (new_idx >= 0 && new_idx < (long)v->nvis) ? new_idx : -1;
+    v->hover_a = 0.0;
+    bool animating = (v->hover_idx >= 0) ||
+                     (v->hover_prev_valid && v->hover_prev_a > 0.0);
+    if (animating) view_hover_kick(v);
+    else view_hover_timer_stop(v);
+    gtk_widget_queue_draw(v->canvas);
+}
+
+static double hover_ease(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static void draw_text_small(AtxFileView *v, cairo_t *cr, const char *text,
+                            double x, double y, double max_w,
+                            const GdkRGBA *color, bool center) {
+    if (!v->layout_small) {
+        draw_text(v, cr, text, x, y, max_w, color, center);
+        return;
+    }
+    pango_layout_set_text(v->layout_small, text, -1);
+    pango_layout_set_ellipsize(v->layout_small, PANGO_ELLIPSIZE_END);
+    pango_layout_set_single_paragraph_mode(v->layout_small, TRUE);
+    pango_layout_set_width(v->layout_small,
+                           max_w > 0 ? (int)(max_w * PANGO_SCALE) : -1);
+    PangoRectangle logical;
+    pango_layout_get_pixel_extents(v->layout_small, NULL, &logical);
+    if (center && max_w > 0) x += (max_w - logical.width) / 2.0;
+    set_source_rgba(cr, color);
+    cairo_move_to(cr, x, y);
+    pango_cairo_show_layout(cr, v->layout_small);
+}
+
+static const char *view_desc_for(AtxFileView *v, const char *name) {
+    if (!v->descs || v->descs->count == 0 || !v->listing_path || !name)
+        return NULL;
+    char path[4096];
+    size_t bl = strlen(v->listing_path);
+    const char *slash = (bl > 0 && v->listing_path[bl - 1] == '/') ? "" : "/";
+    int n = snprintf(path, sizeof path, "%s%s%s", v->listing_path, slash, name);
+    if (n <= 0 || (size_t)n >= sizeof path) return NULL;
+    return atx_desc_get(v->descs, path);
+}
+
+static void view_draw_header(GtkWidget *widget, cairo_t *cr, gpointer data) {
+    (void)widget;
+    AtxFileView *v = data;
+    int width = gtk_widget_get_allocated_width(GTK_WIDGET(data));
+    GdkRGBA fg_fb = {0.15, 0.15, 0.18, 1.0};
+    GdkRGBA bg_fb = {0.95, 0.95, 0.96, 1.0};
+    GdkRGBA line_fb = {0.80, 0.80, 0.84, 1.0};
+    GdkRGBA fg, bg, line;
+    atex_lookup(GTK_WIDGET(data), "atex_text_color", "theme_text_color",
+                &fg_fb, &fg);
+    atex_lookup(GTK_WIDGET(data), "atex_surface_color", "theme_base_color",
+                &bg_fb, &bg);
+    atex_lookup(GTK_WIDGET(data), "atex_border_color",
+                "theme_unfocused_bg_color", &line_fb, &line);
+    set_source_rgba(cr, &bg);
+    cairo_paint(cr);
+    cairo_set_source_rgba(cr, line.red, line.green, line.blue, 0.45);
+    cairo_rectangle(cr, 0, HEADER_H - 1, width, 1);
+    cairo_fill(cr);
+
+    int name_w, desc_x, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    char label[320];
+    struct {
+        const char *title;
+        AtxSortKey key;
+        int x;
+        int w;
+        bool sortable;
+    } cols[5] = {
+        {"Name", ATX_SORT_NAME, 8, name_w, true},
+        {"Description", ATX_SORT_NAME, desc_x, 180, false},
+        {"Date modified", ATX_SORT_MODIFIED, mod_x, 140, true},
+        {"Type", ATX_SORT_TYPE, type_x, 100, true},
+        {"Size", ATX_SORT_SIZE, size_x, 90, true},
+    };
+    int ncols = v->mode == ATX_VIEW_LIST ? 1 : 5;
+    for (int i = 0; i < ncols; i++) {
+        snprintf(label, sizeof label, "%s", cols[i].title);
+        bool active = cols[i].sortable && v->sort_key == cols[i].key;
+        if (active) {
+            strncat(label, v->sort_desc ? "  \xe2\x96\xbc" : "  \xe2\x96\xb2",
+                    sizeof label - strlen(label) - 1);
+        }
+        GdkRGBA txt = fg;
+        if (active) {
+            txt.red = fg.red * 0.8;
+            txt.green = fg.green * 0.8;
+            txt.blue = fg.blue * 0.8;
+        }
+        draw_text(v, cr, label, cols[i].x, 6, cols[i].w - 4, &txt,
+                  cols[i].key == ATX_SORT_SIZE);
+    }
+}
+
+static void view_update_header(AtxFileView *v) {
+    if (v->header) gtk_widget_queue_draw(v->header);
+}
+
+static void view_draw_section_header(AtxFileView *v, cairo_t *cr,
+                                     const char *title, int y,
+                                     bool collapsed, const GdkRGBA *text) {
+    GdkRGBA hc = *text;
+    hc.alpha = 0.80;
+    set_source_rgba(cr, &hc);
+    cairo_set_line_width(cr, 1.7);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    double cx = 25.0, cy = y + 17.0;
+    if (collapsed) {
+        cairo_move_to(cr, cx - 2.5, cy - 5.0);
+        cairo_line_to(cr, cx + 3.5, cy);
+        cairo_line_to(cr, cx - 2.5, cy + 5.0);
+    } else {
+        cairo_move_to(cr, cx - 5.0, cy - 2.5);
+        cairo_line_to(cr, cx, cy + 3.5);
+        cairo_line_to(cr, cx + 5.0, cy - 2.5);
+    }
+    cairo_stroke(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+    if (v->layout_title) {
+        pango_layout_set_text(v->layout_title, title, -1);
+        pango_layout_set_ellipsize(v->layout_title, PANGO_ELLIPSIZE_END);
+        pango_layout_set_single_paragraph_mode(v->layout_title, TRUE);
+        pango_layout_set_width(v->layout_title, -1);
+        GdkRGBA tc = *text;
+        tc.alpha = 0.92;
+        set_source_rgba(cr, &tc);
+        cairo_move_to(cr, 40, y + 9);
+        pango_cairo_show_layout(cr, v->layout_title);
+    }
+}
+
+static void view_draw_extra_section(AtxFileView *v, cairo_t *cr,
+                                    const ViewExtraList *list,
+                                    const char *title, int top, int body,
+                                    int section, bool collapsed, int width,
+                                    const GdkRGBA *text, const GdkRGBA *sel_bg,
+                                    const GdkRGBA *sel_fg) {
+    view_draw_section_header(v, cr, title, top, collapsed, text);
+    if (collapsed) return;
+    if (list->count == 0) {
+        const char *hint =
+            section == 0
+                ? "No favorites yet \xe2\x80\x94 right-click an item and choose Add to Favorites"
+                : "No recent files yet \xe2\x80\x94 files you open in ATEX appear here";
+        GdkRGBA dim = *text;
+        dim.alpha = 0.55;
+        char *h = safe_utf8(hint);
+        draw_text(v, cr, h, 40, body + 5, width - 64, &dim, false);
+        g_free(h);
+        return;
+    }
+    bool show_date = width >= 460;
+    bool show_loc = width >= 680;
+    int name_w = show_date ? (int)(width * 0.48) - 58 : width - 64;
+    if (name_w < 120) name_w = 120;
+    int date_x = 58 + name_w + 12;
+    int date_w = show_date ? (int)(width * 0.22) - 12 : 0;
+    if (date_w < 100) date_w = 100;
+    int loc_x = date_x + date_w + 8;
+    int loc_w = width - loc_x - 16;
+    for (size_t i = 0; i < list->count; i++) {
+        const ViewExtraItem *it = &list->items[i];
+        int y = body + (int)i * QA_EXTRA_ROW_H;
+        bool sel = v->extra_sel_section == section &&
+                   v->extra_sel_idx == (long)i;
+        bool hov = v->extra_hover_section == section &&
+                   v->extra_hover_idx == (long)i;
+        if (!sel && hov) {
+            draw_hover_card(cr, 8, y + 2, width - 16, QA_EXTRA_ROW_H - 4,
+                            sel_bg, 1.0);
+        }
+        if (sel) {
+            set_source_rgba(cr, sel_bg);
+            rounded_rect(cr, 8, y + 2, width - 16, QA_EXTRA_ROW_H - 4, 7.0);
+            cairo_fill(cr);
+        }
+        GdkRGBA fg = sel ? *sel_fg : *text;
+        draw_icon(v, cr, it->is_dir ? ATX_KIND_DIR : ATX_KIND_FILE,
+                  it->is_dir ? folder_icon_name(it->name) : NULL, 28,
+                  y + (QA_EXTRA_ROW_H - 18) / 2, 18);
+        char *nm = safe_utf8(it->name);
+        draw_text(v, cr, nm, 58, y + (QA_EXTRA_ROW_H - 16) / 2, name_w, &fg,
+                  false);
+        g_free(nm);
+        if (show_date) {
+            GdkRGBA dc = fg;
+            dc.alpha = sel ? 0.88 : 0.68;
+            draw_text_small(v, cr, it->date, date_x,
+                            y + (QA_EXTRA_ROW_H - 14) / 2, date_w, &dc,
+                            false);
+        }
+        if (show_loc && loc_w > 40) {
+            GdkRGBA lc = fg;
+            lc.alpha = sel ? 0.86 : 0.58;
+            char *loc = safe_utf8(it->location);
+            draw_text_small(v, cr, loc, loc_x,
+                            y + (QA_EXTRA_ROW_H - 14) / 2, loc_w, &lc, false);
+            g_free(loc);
+        }
+    }
+}
+
+static void view_draw_quick_sections(AtxFileView *v, cairo_t *cr, int width,
+                                     const GdkRGBA *text,
+                                     const GdkRGBA *sel_bg,
+                                     const GdkRGBA *sel_fg) {
+    QaGeom g;
+    qa_geometry(v, width, &g);
+    view_draw_extra_section(v, cr, &v->fav_list, "Favorites", g.fav_top,
+                            g.fav_body, 0, v->fav_collapsed, width, text,
+                            sel_bg, sel_fg);
+    view_draw_extra_section(v, cr, &v->rec_list, "Recent", g.recent_top,
+                            g.recent_body, 1, v->recent_collapsed, width,
+                            text, sel_bg, sel_fg);
+}
+
+static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
+                                 gpointer data) {
+    AtxFileView *v = data;
+    int width = gtk_widget_get_allocated_width(widget);
+    int height = gtk_widget_get_allocated_height(widget);
+    GdkRGBA base_fb = {1, 1, 1, 1};
+    GdkRGBA text_fb = {0.12, 0.12, 0.15, 1};
+    GdkRGBA sel_bg_fb = {0.20, 0.45, 0.85, 1};
+    GdkRGBA sel_fg_fb = {1, 1, 1, 1};
+    GdkRGBA base, text, sel_bg, sel_fg;
+    atex_lookup(widget, "atex_surface_color", "theme_base_color", &base_fb,
+                &base);
+    atex_lookup(widget, "atex_text_color", "theme_text_color", &text_fb,
+                &text);
+    atex_lookup(widget, "atex_accent_color", "theme_selected_bg_color",
+                &sel_bg_fb, &sel_bg);
+    atex_lookup(widget, "atex_selection_text_color", "theme_selected_fg_color",
+                &sel_fg_fb, &sel_fg);
+
+    set_source_rgba(cr, &base);
+    cairo_paint(cr);
+
+    if (view_is_quick_tiles(v)) view_draw_quick_header(v, cr, &text);
+
+    if (v->nvis == 0) {
+        const char *msg = (v->filter && v->filter[0])
+                              ? "No matching items"
+                              : (view_is_quick_tiles(v)
+                                     ? "No pinned folders — right-click a main folder in the sidebar to pin it"
+                                     : "This folder is empty");
+        GdkRGBA dim = text;
+        dim.alpha = 0.55;
+        int ey = view_is_quick_tiles(v) ? QA_HEADER_H + 6 : 24;
+        draw_text(v, cr, msg, 24, ey, width - 48, &dim, false);
+        if (view_is_quick_tiles(v))
+            view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
+        return TRUE;
+    }
+
+    /* Fading-out hover card from the previous cell (if any). */
+    if (v->hover_prev_valid && v->hover_prev_a > 0.0) {
+        view_draw_hover_rect(v, cr, v->hover_prev_x, v->hover_prev_y,
+                             v->hover_prev_w, v->hover_prev_h, &sel_bg,
+                             hover_ease(v->hover_prev_a));
+    }
+
+    double clip_x1, clip_y1, clip_x2, clip_y2;
+    cairo_clip_extents(cr, &clip_x1, &clip_y1, &clip_x2, &clip_y2);
+    (void)clip_x2;
+    if (view_is_quick_tiles(v)) {
+        int cols = qa_cols(v, width);
+        int tw = qa_tile_w(v, width);
+        long first_row = (long)floor((clip_y1 - QA_HEADER_H) / QA_TILE_H);
+        long last_row = (long)ceil((clip_y2 - QA_HEADER_H) / QA_TILE_H);
+        if (first_row < 0) first_row = 0;
+        for (long r = first_row; r <= last_row; r++) {
+            for (int c = 0; c < cols; c++) {
+                size_t vi = (size_t)r * (size_t)cols + (size_t)c;
+                if (vi >= v->nvis) break;
+                AtxEntry *e = &v->listing.entries[v->visible[vi]];
+                atx_entry_ensure_kind(&v->listing, e);
+                int cx = c * tw;
+                int cy = QA_HEADER_H + (int)r * QA_TILE_H;
+                bool sel = name_is_selected(v, e->name);
+                if (!sel && (long)vi == v->hover_idx && v->hover_a > 0.0) {
+                    view_draw_hover_rect(v, cr, cx, cy, tw, QA_TILE_H, &sel_bg,
+                                         hover_ease(v->hover_a));
+                }
+                if (sel) {
+                    set_source_rgba(cr, &sel_bg);
+                    rounded_rect(cr, cx + 4, cy + 3, tw - 8, QA_TILE_H - 6,
+                                 8.0);
+                    cairo_fill(cr);
+                }
+                GdkRGBA fg = sel ? sel_fg : text;
+                draw_icon(v, cr, e->kind, entry_icon_name(e), cx + 18,
+                          cy + (QA_TILE_H - QA_ICON) / 2, QA_ICON);
+                char *nm = safe_utf8(e->name);
+                draw_text(v, cr, nm, cx + 98, cy + 12, tw - 116, &fg, false);
+                g_free(nm);
+                const char *desc = view_desc_for(v, e->name);
+                bool has_desc = desc && desc[0];
+                if (has_desc) {
+                    GdkRGBA dc = sel ? sel_fg : text;
+                    dc.alpha = sel ? 0.86 : 0.60;
+                    char *dtext = safe_utf8(desc);
+                    draw_text_small(v, cr, dtext, cx + 98, cy + 33, tw - 116,
+                                    &dc, false);
+                    g_free(dtext);
+                }
+                /* Pin button: filled accent when this tile is hovered so it
+                 * reads as clickable; click unpins from Quick access. */
+                GdkRGBA pc;
+                if (sel) pc = sel_fg;
+                else if ((long)vi == v->hover_idx) pc = sel_bg;
+                else pc = text;
+                pc.alpha = sel ? 0.85 : ((long)vi == v->hover_idx ? 0.90 : 0.55);
+                int pin_y = cy + (has_desc ? 56 : 34);
+                draw_pin(cr, cx + 98, pin_y, 13.0, &pc);
+            }
+        }
+        view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
+        return TRUE;
+    }
+
+    if (v->mode == ATX_VIEW_GRID) {
+        int cols = view_cols(v, width);
+        int gi = view_icon_size(v);
+        int cw = view_cell_w(v);
+        int ch = view_cell_h(v);
+        long first_row = (long)floor(clip_y1 / ch);
+        long last_row = (long)ceil(clip_y2 / ch);
+        if (first_row < 0) first_row = 0;
+        for (long r = first_row; r <= last_row; r++) {
+            for (int c = 0; c < cols; c++) {
+                size_t vi = (size_t)r * (size_t)cols + (size_t)c;
+                if (vi >= v->nvis) break;
+                AtxEntry *e = &v->listing.entries[v->visible[vi]];
+                atx_entry_ensure_kind(&v->listing, e);
+                int cx = c * cw;
+                int cy = (int)r * ch;
+                bool sel = name_is_selected(v, e->name);
+                if (!sel && (long)vi == v->hover_idx && v->hover_a > 0.0) {
+                    view_draw_hover_rect(v, cr, cx, cy, cw, ch, &sel_bg,
+                                         hover_ease(v->hover_a));
+                }
+                if (sel) {
+                    set_source_rgba(cr, &sel_bg);
+                    rounded_rect(cr, cx + 8, cy + 6, cw - 16, ch - 12, 10.0);
+                    cairo_fill(cr);
+                }
+                GdkRGBA fg = sel ? sel_fg : text;
+                int icon_pad = v->density == ATX_DENSITY_COMPACT
+                                   ? 8
+                                   : (v->density == ATX_DENSITY_COMFORTABLE
+                                          ? 18
+                                          : 14);
+                int name_dy = v->density == ATX_DENSITY_COMPACT
+                                  ? 12
+                                  : (v->density == ATX_DENSITY_COMFORTABLE
+                                         ? 24
+                                         : 18);
+                draw_icon(v, cr, e->kind, entry_icon_name(e),
+                          cx + (cw - gi) / 2, cy + icon_pad, gi);
+                char *nm = safe_utf8(e->name);
+                draw_text(v, cr, nm, cx + 8, cy + gi + name_dy, cw - 16, &fg,
+                          true);
+                g_free(nm);
+                const char *desc = view_desc_for(v, e->name);
+                if (desc && desc[0]) {
+                    GdkRGBA dc = sel ? sel_fg : text;
+                    dc.alpha = sel ? 0.88 : 0.60;
+                    char *dtext = safe_utf8(desc);
+                    draw_text_small(v, cr, dtext, cx + 10,
+                                    cy + gi + name_dy + 17, cw - 20, &dc, true);
+                    g_free(dtext);
+                }
+            }
+        }
+        return TRUE;
+    }
+
+    int row_h = view_row_height(v);
+    long first = (long)floor(clip_y1 / row_h);
+    long last = (long)ceil(clip_y2 / row_h);
+    if (first < 0) first = 0;
+    if (last >= (long)v->nvis) last = (long)v->nvis - 1;
+    int name_w, desc_x, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    for (long i = first; i <= last; i++) {
+        AtxEntry *e = &v->listing.entries[v->visible[i]];
+        atx_entry_ensure_kind(&v->listing, e);
+        atx_entry_ensure_stat(&v->listing, e);
+        int y = (int)i * row_h;
+        bool sel = name_is_selected(v, e->name);
+        if (!sel && i == v->hover_idx && v->hover_a > 0.0) {
+            draw_hover_card(cr, 4, y + 2, width - 8, row_h - 4, &sel_bg,
+                            hover_ease(v->hover_a));
+        }
+        GdkRGBA fg = sel ? sel_fg : text;
+        if (sel) {
+            set_source_rgba(cr, &sel_bg);
+            rounded_rect(cr, 4, y + 2, width - 8, row_h - 4, 7.0);
+            cairo_fill(cr);
+        }
+        int isize = v->density == ATX_DENSITY_COMFORTABLE ? 20 : 16;
+        draw_icon(v, cr, e->kind, entry_icon_name(e), 8,
+                  y + (row_h - isize) / 2, isize);
+        char *nm = safe_utf8(e->name);
+        if (v->mode == ATX_VIEW_LIST) {
+            draw_text(v, cr, nm, 30, y + (row_h - 16) / 2, width - 38, &fg,
+                      false);
+        } else {
+            draw_text(v, cr, nm, 30, y + (row_h - 16) / 2, name_w - 26, &fg,
+                      false);
+            const char *desc = view_desc_for(v, e->name);
+            if (desc && desc[0]) {
+                GdkRGBA dc = sel ? sel_fg : text;
+                dc.alpha = sel ? 0.88 : 0.58;
+                char *dtext = safe_utf8(desc);
+                draw_text(v, cr, dtext, desc_x,
+                          y + (row_h - 16) / 2, 172, &dc, false);
+                g_free(dtext);
+            }
+            char date[64] = "";
+            if (e->stat_loaded && e->stat_ok) {
+                struct tm tm;
+                time_t t = (time_t)e->mtime_sec;
+                if (localtime_r(&t, &tm)) {
+                    strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
+                }
+            }
+            draw_text(v, cr, date, mod_x, y + (row_h - 16) / 2, 134, &fg,
+                      false);
+            draw_text(v, cr, kind_label(e->kind, e->kind_known), type_x,
+                      y + (row_h - 16) / 2, 96, &fg, false);
+            if (e->kind == ATX_KIND_FILE && e->stat_loaded && e->stat_ok) {
+                char sbuf[48];
+                format_size(e->size, sbuf, sizeof sbuf);
+                draw_text(v, cr, sbuf, size_x, y + (row_h - 16) / 2, 86, &fg,
+                          false);
+            }
+        }
+        g_free(nm);
+    }
+    (void)height;
+    return TRUE;
+}
+
+static long view_hit_test(AtxFileView *v, double x, double y, int width) {
+    if (v->nvis == 0 || y < 0) return -1;
+    if (view_is_quick_tiles(v)) {
+        if (y < QA_HEADER_H) return -1;
+        int cols = qa_cols(v, width);
+        int tw = qa_tile_w(v, width);
+        int row = (int)floor((y - QA_HEADER_H) / QA_TILE_H);
+        int col = (int)floor(x / tw);
+        if (col < 0 || col >= cols || tw <= 0) return -1;
+        size_t idx = (size_t)row * (size_t)cols + (size_t)col;
+        if (idx >= v->nvis) return -1;
+        return (long)idx;
+    }
+    if (v->mode == ATX_VIEW_GRID) {
+        int cols = view_cols(v, width);
+        int row = (int)floor(y / view_cell_h(v));
+        int col = (int)floor(x / view_cell_w(v));
+        if (col < 0 || col >= cols) return -1;
+        size_t idx = (size_t)row * (size_t)cols + (size_t)col;
+        if (idx >= v->nvis) return -1;
+        return (long)idx;
+    }
+    int row_h = view_row_height(v);
+    long idx = (long)floor(y / row_h);
+    if (idx < 0 || (size_t)idx >= v->nvis) return -1;
+    return idx;
+}
+
+static void view_drag_data_get(GtkWidget *widget, GdkDragContext *ctx,
+                               GtkSelectionData *sel, guint info, guint time,
+                               gpointer data) {
+    (void)widget;
+    (void)ctx;
+    (void)info;
+    (void)time;
+    AtxFileView *v = data;
+    if (!v->drag_path) return;
+    gtk_selection_data_set(sel, gtk_selection_data_get_target(sel), 8,
+                           (const guchar *)v->drag_path,
+                           (int)strlen(v->drag_path));
+}
+
+static void view_drag_end(GtkWidget *widget, GdkDragContext *ctx,
+                          gpointer data) {
+    (void)widget;
+    (void)ctx;
+    AtxFileView *v = data;
+    v->dragging = false;
+    v->press_valid = false;
+    g_clear_pointer(&v->drag_path, g_free);
+}
+
+static gboolean view_button_release(GtkWidget *widget, GdkEventButton *ev,
+                                    gpointer data) {
+    (void)widget;
+    (void)ev;
+    AtxFileView *v = data;
+    v->press_valid = false;
+    if (!v->dragging) g_clear_pointer(&v->drag_path, g_free);
+    return FALSE;
+}
+
+typedef enum {
+    QX_NONE,
+    QX_HDR_FAV,
+    QX_HDR_RECENT,
+    QX_FAV,
+    QX_RECENT
+} QuickExtraKind;
+
+typedef struct {
+    QuickExtraKind kind;
+    size_t idx;
+} QuickExtra;
+
+static QuickExtra view_quick_extra_hit(AtxFileView *v, double x, double y,
+                                       int width) {
+    QuickExtra none = {QX_NONE, 0};
+    if (!view_is_quick_tiles(v) || x < 0 || x >= width) return none;
+    QaGeom g;
+    qa_geometry(v, width, &g);
+    if (y >= g.fav_top && y < g.recent_top) {
+        if (y < g.fav_body) {
+            QuickExtra h = {QX_HDR_FAV, 0};
+            return h;
+        }
+        if (!v->fav_collapsed) {
+            double ry = y - g.fav_body;
+            int row = (int)floor(ry / QA_EXTRA_ROW_H);
+            if (row >= 0 && (size_t)row < v->fav_list.count) {
+                QuickExtra h = {QX_FAV, (size_t)row};
+                return h;
+            }
+        }
+    } else if (y >= g.recent_top && y < g.total) {
+        if (y < g.recent_body) {
+            QuickExtra h = {QX_HDR_RECENT, 0};
+            return h;
+        }
+        if (!v->recent_collapsed) {
+            double ry = y - g.recent_body;
+            int row = (int)floor(ry / QA_EXTRA_ROW_H);
+            if (row >= 0 && (size_t)row < v->rec_list.count) {
+                QuickExtra h = {QX_RECENT, (size_t)row};
+                return h;
+            }
+        }
+    }
+    return none;
+}
+
+static gboolean view_motion_notify(GtkWidget *widget, GdkEventMotion *ev,
+                                   gpointer data) {
+    AtxFileView *v = data;
+    int width = gtk_widget_get_allocated_width(widget);
+    int ehs = -1;
+    long ehi = -1;
+    if (v->quick_access) {
+        QuickExtra qx = view_quick_extra_hit(v, ev->x, ev->y, width);
+        if (qx.kind == QX_FAV) {
+            ehs = 0;
+            ehi = (long)qx.idx;
+        } else if (qx.kind == QX_RECENT) {
+            ehs = 1;
+            ehi = (long)qx.idx;
+        }
+    }
+    if (ehs != v->extra_hover_section || ehi != v->extra_hover_idx) {
+        v->extra_hover_section = ehs;
+        v->extra_hover_idx = ehi;
+        gtk_widget_queue_draw(v->canvas);
+    }
+    long idx = view_hit_test(v, ev->x, ev->y, width);
+    if (idx != v->hover_idx) view_hover_move(v, idx);
+    if (v->press_valid && !v->dragging && v->drag_path &&
+        (ev->state & GDK_BUTTON1_MASK)) {
+        double dx = ev->x - v->press_x;
+        double dy = ev->y - v->press_y;
+        if (dx * dx + dy * dy >= 64.0) {
+            v->press_valid = false;
+            v->dragging = true;
+            GtkTargetList *targets = gtk_target_list_new(
+                view_drag_targets, G_N_ELEMENTS(view_drag_targets));
+            GdkDragContext *ctx = gtk_drag_begin_with_coordinates(
+                widget, targets, GDK_ACTION_MOVE | GDK_ACTION_COPY, 1,
+                (GdkEvent *)ev, ev->x, ev->y);
+            gtk_target_list_unref(targets);
+            if (!ctx) {
+                v->dragging = false;
+                g_clear_pointer(&v->drag_path, g_free);
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean view_leave_notify(GtkWidget *widget, GdkEventCrossing *ev,
+                                  gpointer data) {
+    (void)widget;
+    (void)ev;
+    AtxFileView *v = data;
+    if (v->hover_idx >= 0) view_hover_move(v, -1);
+    if (v->extra_hover_section >= 0) {
+        v->extra_hover_section = -1;
+        v->extra_hover_idx = -1;
+        gtk_widget_queue_draw(v->canvas);
+    }
+    return FALSE;
+}
+
+/* True when (x, y) is on the pin glyph of quick-access tile vis_idx. */
+static bool view_pin_hit(AtxFileView *v, size_t vis_idx, double x, double y,
+                         int width) {
+    if (!view_is_quick_tiles(v) || vis_idx >= v->nvis) return false;
+    int cols = qa_cols(v, width);
+    int tw = qa_tile_w(v, width);
+    int row = (int)(vis_idx / (size_t)cols);
+    int col = (int)(vis_idx % (size_t)cols);
+    int cx = col * tw;
+    int cy = QA_HEADER_H + row * QA_TILE_H;
+    const AtxEntry *e = &v->listing.entries[v->visible[vis_idx]];
+    const char *desc = view_desc_for(v, e->name);
+    bool has_desc = desc && desc[0];
+    int pin_y = cy + (has_desc ? 56 : 34);
+    return x >= cx + 86 && x <= cx + 128 && y >= pin_y - 6 &&
+           y <= pin_y + 26;
+}
+
+static gboolean view_button_press(GtkWidget *widget, GdkEventButton *ev,
+                                  gpointer data) {
+    AtxFileView *v = data;
+    gtk_widget_grab_focus(widget);
+    int width = gtk_widget_get_allocated_width(widget);
+    if (v->quick_access) {
+        QuickExtra qx = view_quick_extra_hit(v, ev->x, ev->y, width);
+        if (qx.kind == QX_HDR_FAV || qx.kind == QX_HDR_RECENT) {
+            if (ev->type == GDK_BUTTON_PRESS && ev->button == 1) {
+                if (qx.kind == QX_HDR_FAV)
+                    v->fav_collapsed = !v->fav_collapsed;
+                else
+                    v->recent_collapsed = !v->recent_collapsed;
+                v->extra_hover_section = -1;
+                v->extra_hover_idx = -1;
+                view_update_layout(v, true);
+            }
+            return TRUE;
+        }
+        if (qx.kind == QX_FAV || qx.kind == QX_RECENT) {
+            int section = qx.kind == QX_FAV ? 0 : 1;
+            const ViewExtraList *list =
+                section == 0 ? &v->fav_list : &v->rec_list;
+            if (qx.idx < list->count) {
+                const char *ep = list->items[qx.idx].path;
+                if (ev->type == GDK_2BUTTON_PRESS && ev->button == 1) {
+                    char *dup = g_strdup(ep);
+                    g_signal_emit(v, signals[SIG_ACTIVATE], 0, dup);
+                    g_free(dup);
+                    return TRUE;
+                }
+                if (ev->type == GDK_BUTTON_PRESS && ev->button == 1) {
+                    atx_file_view_clear_selection(v);
+                    v->extra_sel_section = section;
+                    v->extra_sel_idx = (long)qx.idx;
+                    gtk_widget_queue_draw(v->canvas);
+                    return TRUE;
+                }
+                if (ev->button == 3) {
+                    v->extra_sel_section = section;
+                    v->extra_sel_idx = (long)qx.idx;
+                    gtk_widget_queue_draw(v->canvas);
+                    char *dup = g_strdup(ep);
+                    g_signal_emit(v, signals[SIG_EXTRA_CONTEXT_MENU], 0, dup,
+                                  section, ev->x_root, ev->y_root);
+                    g_free(dup);
+                    return TRUE;
+                }
+            }
+        }
+        if (ev->type == GDK_BUTTON_PRESS && ev->button == 1 &&
+            v->extra_sel_section >= 0) {
+            v->extra_sel_section = -1;
+            v->extra_sel_idx = -1;
+            gtk_widget_queue_draw(v->canvas);
+        }
+    }
+    long idx = view_hit_test(v, ev->x, ev->y, width);
+    if (ev->type == GDK_BUTTON_PRESS && ev->button == 1 && idx >= 0 &&
+        view_pin_hit(v, (size_t)idx, ev->x, ev->y, width) &&
+        v->pins && v->listing_path) {
+        const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+        char *p = atx_path_join(v->listing_path, e->name, NULL);
+        if (p) {
+            g_signal_emit(v, signals[SIG_PIN_CLICKED], 0, p);
+            g_free(p);
+        }
+        return TRUE;
+    }
+    if (ev->type == GDK_2BUTTON_PRESS && ev->button == 1) {
+        if (idx >= 0) {
+            const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+            char *p = atx_path_join(v->listing_path, e->name, NULL);
+            if (p) {
+                g_signal_emit(v, signals[SIG_ACTIVATE], 0, p);
+                g_free(p);
+            }
+        }
+        return TRUE;
+    }
+    if (ev->button != 1 && ev->button != 3) return FALSE;
+    if (ev->button == 1) {
+        bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+        bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+        if (idx >= 0) {
+            const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+            if (shift) {
+                view_set_focus_visible(v, idx, true, true);
+            } else if (ctrl) {
+                if (g_hash_table_contains(v->selected, e->name)) {
+                    g_hash_table_remove(v->selected, e->name);
+                } else {
+                    g_hash_table_add(v->selected, g_strdup(e->name));
+                }
+                g_free(v->focus_name);
+                v->focus_name = g_strdup(e->name);
+                v->anchor = idx;
+                g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+                gtk_widget_queue_draw(v->canvas);
+            } else {
+                view_set_focus_visible(v, idx, false, false);
+            }
+        } else if (!ctrl && !shift) {
+            atx_file_view_clear_selection(v);
+        }
+        v->press_valid = false;
+        g_clear_pointer(&v->drag_path, g_free);
+        if (ev->type == GDK_BUTTON_PRESS && idx >= 0 && v->listing_path) {
+            const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+            char *p = atx_path_join(v->listing_path, e->name, NULL);
+            if (p && g_file_test(p, G_FILE_TEST_IS_DIR)) {
+                v->press_valid = true;
+                v->press_x = ev->x;
+                v->press_y = ev->y;
+                v->drag_path = p;
+                p = NULL;
+            }
+            g_free(p);
+        }
+    } else {
+        /* Right click: select target if not already selected, then menu. */
+        if (idx >= 0) {
+            const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+            if (!name_is_selected(v, e->name)) {
+                view_set_focus_visible(v, idx, false, false);
+            }
+            char *p = atx_path_join(v->listing_path, e->name, NULL);
+            if (p) {
+                g_signal_emit(v, signals[SIG_CONTEXT_MENU], 0, p, ev->x_root,
+                              ev->y_root);
+                g_free(p);
+            }
+        } else {
+            atx_file_view_clear_selection(v);
+            g_signal_emit(v, signals[SIG_CONTEXT_MENU], 0, NULL, ev->x_root,
+                          ev->y_root);
+        }
+    }
+    return TRUE;
+}
+
+static long view_focus_index(AtxFileView *v) {
+    if (!v->focus_name) return -1;
+    for (size_t i = 0; i < v->nvis; i++) {
+        if (strcmp(v->listing.entries[v->visible[i]].name, v->focus_name) == 0)
+            return (long)i;
+    }
+    return -1;
+}
+
+static void view_activate_index(AtxFileView *v, long idx) {
+    if (idx < 0 || (size_t)idx >= v->nvis) return;
+    const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+    char *p = atx_path_join(v->listing_path, e->name, NULL);
+    if (p) {
+        g_signal_emit(v, signals[SIG_ACTIVATE], 0, p);
+        g_free(p);
+    }
+}
+
+static gboolean view_key_press(GtkWidget *widget, GdkEventKey *ev,
+                               gpointer data) {
+    AtxFileView *v = data;
+    (void)widget;
+    long cur = view_focus_index(v);
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    int cols =
+        v->mode == ATX_VIEW_GRID
+            ? view_cols(v, v->last_width > 0 ? v->last_width : view_cell_w(v) * 4)
+            : 1;
+    long move_to = cur;
+    switch (ev->keyval) {
+        case GDK_KEY_Down: move_to = cur < 0 ? 0 : cur + cols; break;
+        case GDK_KEY_Up: move_to = cur < 0 ? 0 : cur - cols; break;
+        case GDK_KEY_Right:
+            if (v->mode == ATX_VIEW_GRID) move_to = cur < 0 ? 0 : cur + 1;
+            break;
+        case GDK_KEY_Left:
+            if (v->mode == ATX_VIEW_GRID) move_to = cur < 0 ? 0 : cur - 1;
+            break;
+        case GDK_KEY_Home: move_to = 0; break;
+        case GDK_KEY_End: move_to = (long)v->nvis - 1; break;
+        case GDK_KEY_Page_Down: {
+            GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
+                GTK_SCROLLED_WINDOW(v->scrolled));
+            int page_rows = adj ? (int)(gtk_adjustment_get_page_size(adj) /
+                                        view_row_height(v))
+                                : 10;
+            if (page_rows < 1) page_rows = 1;
+            move_to = cur < 0 ? page_rows : cur + (long)page_rows * cols;
+            break;
+        }
+        case GDK_KEY_Page_Up: {
+            GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
+                GTK_SCROLLED_WINDOW(v->scrolled));
+            int page_rows = adj ? (int)(gtk_adjustment_get_page_size(adj) /
+                                        view_row_height(v))
+                                : 10;
+            if (page_rows < 1) page_rows = 1;
+            move_to = cur < 0 ? 0 : cur - (long)page_rows * cols;
+            break;
+        }
+        case GDK_KEY_Return:
+        case GDK_KEY_KP_Enter:
+            view_activate_index(v, cur);
+            return TRUE;
+        case GDK_KEY_F2:
+            if (cur >= 0) {
+                const AtxEntry *e = &v->listing.entries[v->visible[cur]];
+                char *p = atx_path_join(v->listing_path, e->name, NULL);
+                if (p) {
+                    atx_file_view_begin_rename(v, p);
+                    g_free(p);
+                }
+            }
+            return TRUE;
+        case GDK_KEY_a:
+            if (ctrl) {
+                g_hash_table_remove_all(v->selected);
+                for (size_t i = 0; i < v->nvis; i++) {
+                    const AtxEntry *e = &v->listing.entries[v->visible[i]];
+                    g_hash_table_add(v->selected, g_strdup(e->name));
+                }
+                v->anchor = 0;
+                g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+                gtk_widget_queue_draw(v->canvas);
+                return TRUE;
+            }
+            break;
+        case GDK_KEY_c:
+        case GDK_KEY_x:
+            if (ctrl) return FALSE; /* let window handle clipboard */
+            break;
+        default: break;
+    }
+    if (move_to != cur) {
+        if (move_to < 0) move_to = 0;
+        if ((size_t)move_to >= v->nvis) move_to = (long)v->nvis - 1;
+        if (move_to >= 0) {
+            view_set_focus_visible(v, move_to, shift, true);
+            view_scroll_to_index(v, move_to);
+        }
+        return TRUE;
+    }
+    /* Type-ahead: printable characters, no modifiers other than shift. */
+    if (!ctrl && !(ev->state & GDK_MOD1_MASK) && ev->string && ev->string[0] &&
+        (unsigned char)ev->string[0] >= 0x20) {
+        gint64 now = g_get_monotonic_time();
+        if (now - v->typeahead_time > 800000) v->typeahead_len = 0;
+        v->typeahead_time = now;
+        size_t slen = strlen(ev->string);
+        if (v->typeahead_len + slen < sizeof v->typeahead - 1) {
+            memcpy(v->typeahead + v->typeahead_len, ev->string, slen);
+            v->typeahead_len += slen;
+            v->typeahead[v->typeahead_len] = '\0';
+        }
+        if (v->nvis > 0 && v->typeahead_len > 0) {
+            long start = cur < 0 ? 0 : cur;
+            for (size_t step = 0; step < v->nvis; step++) {
+                long idx = (start + (long)step) % (long)v->nvis;
+                const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+                if (g_ascii_strncasecmp(e->name, v->typeahead,
+                                        v->typeahead_len) == 0) {
+                    view_set_focus_visible(v, idx, false, false);
+                    view_scroll_to_index(v, idx);
+                    break;
+                }
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean view_scroll_event(GtkWidget *widget, GdkEventScroll *ev,
+                                  gpointer data) {
+    (void)widget;
+    AtxFileView *v = data;
+    GtkAdjustment *adj =
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scrolled));
+    if (!adj) return FALSE;
+    double delta = 0;
+    if (ev->direction == GDK_SCROLL_UP) delta = -3 * ROW_H;
+    else if (ev->direction == GDK_SCROLL_DOWN) delta = 3 * ROW_H;
+    else if (ev->direction == GDK_SCROLL_SMOOTH && ev->delta_y != 0)
+        delta = ev->delta_y * 3 * ROW_H;
+    else return FALSE;
+    double val = gtk_adjustment_get_value(adj) + delta;
+    double max = gtk_adjustment_get_upper(adj) -
+                 gtk_adjustment_get_page_size(adj);
+    if (max < 0) max = 0;
+    if (val < 0) val = 0;
+    if (val > max) val = max;
+    gtk_adjustment_set_value(adj, val);
+    if (v->hover_idx >= 0) view_hover_reset(v);
+    if (v->extra_hover_section >= 0) {
+        v->extra_hover_section = -1;
+        v->extra_hover_idx = -1;
+        gtk_widget_queue_draw(v->canvas);
+    }
+    return TRUE;
+}
+
+static gboolean view_header_press(GtkWidget *widget, GdkEventButton *ev,
+                                  gpointer data) {
+    (void)widget;
+    AtxFileView *v = data;
+    if (ev->button != 1) return FALSE;
+    int width = gtk_widget_get_allocated_width(v->header);
+    int name_w, desc_x, mod_x, type_x, size_x;
+    view_columns(v, width, &name_w, &desc_x, &mod_x, &type_x, &size_x);
+    AtxSortKey key = v->sort_key;
+    if (v->mode == ATX_VIEW_LIST) {
+        key = ATX_SORT_NAME;
+    } else if (ev->x < desc_x) {
+        key = ATX_SORT_NAME;
+    } else if (ev->x < mod_x) {
+        return TRUE; /* description column is not sortable */
+    } else if (ev->x < type_x) {
+        key = ATX_SORT_MODIFIED;
+    } else if (ev->x < size_x) {
+        key = ATX_SORT_TYPE;
+    } else {
+        key = ATX_SORT_SIZE;
+    }
+    g_signal_emit(v, signals[SIG_SORT_CHANGED], 0, (int)key);
+    return TRUE;
+}
+
+static void view_canvas_allocate(GtkWidget *widget, GdkRectangle *alloc,
+                                 gpointer data) {
+    (void)widget;
+    AtxFileView *v = data;
+    if (alloc->width != v->last_width) {
+        v->last_width = alloc->width;
+        if (v->mode == ATX_VIEW_GRID) view_update_layout(v, true);
+    }
+}
+
+static void view_rename_hide(AtxFileView *v) {
+    if (!v->renaming) return;
+    v->renaming = false;
+    gtk_widget_set_visible(v->rename_entry, FALSE);
+    g_free(v->rename_old_path);
+    v->rename_old_path = NULL;
+    gtk_widget_grab_focus(v->canvas);
+}
+
+static void view_rename_commit(AtxFileView *v) {
+    if (!v->renaming) return;
+    const char *text = gtk_entry_get_text(GTK_ENTRY(v->rename_entry));
+    if (!text) text = "";
+    char *new_name = g_strdup(text);
+    char *old_path = g_strdup(v->rename_old_path);
+    view_rename_hide(v);
+    if (new_name[0] && old_path) {
+        char *base = g_path_get_basename(old_path);
+        bool same = base && strcmp(base, new_name) == 0;
+        g_free(base);
+        if (!same) g_signal_emit(v, signals[SIG_RENAME_COMMITTED], 0, old_path,
+                                 new_name);
+    }
+    g_free(old_path);
+    g_free(new_name);
+}
+
+static void view_rename_activate(GtkEntry *entry, gpointer data) {
+    (void)entry;
+    view_rename_commit(data);
+}
+
+static gboolean view_rename_focus_out(GtkWidget *widget, GdkEventFocus *ev,
+                                      gpointer data) {
+    (void)widget;
+    (void)ev;
+    AtxFileView *v = data;
+    if (v->renaming) view_rename_commit(v);
+    return FALSE;
+}
+
+static gboolean view_rename_key(GtkWidget *widget, GdkEventKey *ev,
+                                gpointer data) {
+    (void)widget;
+    AtxFileView *v = data;
+    if (ev->keyval == GDK_KEY_Escape) {
+        view_rename_hide(v);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void atx_file_view_begin_rename(AtxFileView *v, const char *path) {
+    if (!v || !path || !v->has_listing) return;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    long idx = -1;
+    for (size_t i = 0; i < v->nvis; i++) {
+        if (strcmp(v->listing.entries[v->visible[i]].name, base) == 0) {
+            idx = (long)i;
+            break;
+        }
+    }
+    if (idx < 0) return;
+    view_set_focus_visible(v, idx, false, false);
+    g_free(v->rename_old_path);
+    v->rename_old_path = g_strdup(path);
+    v->renaming = true;
+    gtk_entry_set_text(GTK_ENTRY(v->rename_entry), base);
+    int x, y, w, h;
+    view_entry_rect(v, (size_t)idx,
+                    v->last_width > 0 ? v->last_width : view_cell_w(v) * 4, &x,
+                    &y, &w, &h);
+    if (view_is_quick_tiles(v)) {
+        int ew = w - 102;
+        if (ew < 80) ew = 80;
+        if (ew > v->last_width - 16 && v->last_width > 80)
+            ew = v->last_width - 16;
+        gtk_widget_set_size_request(v->rename_entry, ew, -1);
+        gtk_widget_set_margin_start(v->rename_entry, x + 86);
+        gtk_widget_set_margin_top(v->rename_entry, y + 6);
+    } else {
+        int ew = v->mode == ATX_VIEW_GRID ? view_cell_w(v) - 24 : 260;
+        if (v->mode == ATX_VIEW_DETAILS || v->mode == ATX_VIEW_LIST) ew = 280;
+        if (ew > v->last_width - 16 && v->last_width > 80)
+            ew = v->last_width - 16;
+        gtk_widget_set_size_request(v->rename_entry, ew, -1);
+        gtk_widget_set_margin_start(v->rename_entry,
+                                    x + (v->mode == ATX_VIEW_GRID ? 12 : 28));
+        gtk_widget_set_margin_top(v->rename_entry,
+                                  y + (v->mode == ATX_VIEW_GRID ? 102 : 1));
+    }
+    gtk_widget_set_visible(v->rename_entry, TRUE);
+    /* Select the basename without its extension for files. */
+    const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+    glong chars = g_utf8_strlen(base, -1);
+    glong sel_end = chars;
+    if (e->kind == ATX_KIND_FILE) {
+        const char *dot = strrchr(base, '.');
+        if (dot && dot != base) {
+            glong prefix = g_utf8_strlen(base, (gssize)(dot - base));
+            if (prefix > 0) sel_end = prefix;
+        }
+    }
+    gtk_editable_select_region(GTK_EDITABLE(v->rename_entry), 0,
+                               (gint)sel_end);
+    gtk_widget_grab_focus(v->rename_entry);
+    view_scroll_to_index(v, idx);
+}
+
+bool atx_file_view_is_renaming(AtxFileView *v) {
+    return v && v->renaming;
+}
+
+void atx_file_view_set_listing(AtxFileView *v, AtxDirListing *listing) {
+    if (!v) {
+        if (listing) atx_dir_listing_free(listing);
+        return;
+    }
+    view_rename_hide(v);
+    view_hover_reset(v);
+    v->extra_hover_section = -1;
+    v->extra_hover_idx = -1;
+    v->extra_sel_section = -1;
+    v->extra_sel_idx = -1;
+    if (v->has_listing) atx_dir_listing_free(&v->listing);
+    memset(&v->listing, 0, sizeof v->listing);
+    v->has_listing = false;
+    g_clear_pointer(&v->listing_path, g_free);
+    if (!listing) {
+        rebuild_visible(v);
+        gtk_widget_queue_draw(v->canvas);
+        view_update_layout(v, true);
+        return;
+    }
+    v->listing = *listing;
+    memset(listing, 0, sizeof *listing);
+    v->has_listing = true;
+    v->listing_path = g_strdup(v->listing.path);
+    rebuild_visible(v);
+    prune_selection(v);
+    gtk_adjustment_set_value(
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scrolled)),
+        0);
+    view_update_layout(v, true);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+const AtxDirListing *atx_file_view_get_listing(AtxFileView *v) {
+    return v && v->has_listing ? &v->listing : NULL;
+}
+
+const char *atx_file_view_get_path(AtxFileView *v) {
+    return v ? v->listing_path : NULL;
+}
+
+void atx_file_view_set_descriptions(AtxFileView *v,
+                                    AtxDescriptionStore *store) {
+    if (!v) return;
+    v->descs = store;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
+void atx_file_view_set_pins(AtxFileView *v, AtxPinStore *store) {
+    if (!v) return;
+    v->pins = store;
+    rebuild_visible(v);
+    prune_selection(v);
+    view_update_layout(v, true);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+void atx_file_view_refresh_pins(AtxFileView *v) {
+    if (!v) return;
+    view_hover_reset(v);
+    rebuild_visible(v);
+    prune_selection(v);
+    view_update_layout(v, true);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+void atx_file_view_set_favorites(AtxFileView *v, AtxFavoriteStore *store) {
+    if (!v) return;
+    v->favorites = store;
+    view_extras_changed(v);
+}
+
+void atx_file_view_set_recent(AtxFileView *v, AtxRecentStore *store) {
+    if (!v) return;
+    v->recent = store;
+    view_extras_changed(v);
+}
+
+void atx_file_view_set_home_dir(AtxFileView *v, const char *home) {
+    if (!v) return;
+    g_free(v->home_dir);
+    v->home_dir = g_strdup(home ? home : "");
+    view_extras_changed(v);
+}
+
+void atx_file_view_refresh_quick_lists(AtxFileView *v) {
+    if (!v) return;
+    view_extras_changed(v);
+}
+
+void atx_file_view_refresh(AtxFileView *v) {
+    if (!v) return;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    if (v->header) gtk_widget_queue_draw(v->header);
+}
+
+void atx_file_view_set_view_mode(AtxFileView *v, AtxViewMode mode) {
+    if (!v) return;
+    if (v->quick_access) mode = ATX_VIEW_GRID;
+    view_rename_hide(v);
+    view_hover_reset(v);
+    v->mode = mode;
+    gtk_widget_set_visible(v->header, mode != ATX_VIEW_GRID);
+    view_update_layout(v, true);
+    gtk_widget_queue_draw(v->header);
+}
+
+void atx_file_view_set_icon_size(AtxFileView *v, int px) {
+    if (!v) return;
+    if (px < GRID_ICON_MIN) px = GRID_ICON_MIN;
+    if (px > GRID_ICON_MAX) px = GRID_ICON_MAX;
+    if (v->icon_size == px) return;
+    v->icon_size = px;
+    view_update_layout(v, true);
+    gtk_widget_queue_draw(v->header);
+}
+
+void atx_file_view_set_density(AtxFileView *v, AtxDensity density) {
+    if (!v) return;
+    if (density != ATX_DENSITY_COMPACT &&
+        density != ATX_DENSITY_COMFORTABLE)
+        density = ATX_DENSITY_NORMAL;
+    if (v->density == density) return;
+    v->density = density;
+    view_rename_hide(v);
+    view_hover_reset(v);
+    view_update_layout(v, true);
+    gtk_widget_queue_draw(v->header);
+}
+
+AtxViewMode atx_file_view_get_view_mode(AtxFileView *v) {
+    return v ? v->mode : ATX_VIEW_GRID;
+}
+
+void atx_file_view_set_sort(AtxFileView *v, AtxSortKey key, bool desc) {
+    if (!v) return;
+    v->sort_key = key;
+    v->sort_desc = desc;
+    view_update_header(v);
+}
+
+size_t atx_file_view_visible_count(AtxFileView *v) {
+    return v ? v->nvis : 0;
+}
+
+void atx_file_view_set_filter(AtxFileView *v, const char *pattern) {
+    if (!v) return;
+    view_rename_hide(v);
+    view_hover_reset(v);
+    g_free(v->filter);
+    v->filter = g_strdup(pattern ? pattern : "");
+    rebuild_visible(v);
+    prune_selection(v);
+    view_update_layout(v, true);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+void atx_file_view_set_quick_access(AtxFileView *v, bool quick) {
+    if (!v || v->quick_access == quick) return;
+    view_rename_hide(v);
+    view_hover_reset(v);
+    v->quick_access = quick;
+    if (quick) {
+        /* Home/Main Menu always uses the grid tile layout. */
+        v->mode = ATX_VIEW_GRID;
+        gtk_widget_set_visible(v->header, FALSE);
+    }
+    v->extra_hover_section = -1;
+    v->extra_hover_idx = -1;
+    v->extra_sel_section = -1;
+    v->extra_sel_idx = -1;
+    view_rebuild_extras(v);
+    rebuild_visible(v);
+    prune_selection(v);
+    view_update_layout(v, true);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+char **atx_file_view_get_selected_paths(AtxFileView *v, size_t *count_out) {
+    if (count_out) *count_out = 0;
+    if (!v || !v->has_listing) {
+        char **empty = g_new0(char *, 1);
+        return empty;
+    }
+    char **out = g_new0(char *, v->nvis + 1);
+    size_t n = 0;
+    for (size_t i = 0; i < v->nvis; i++) {
+        const AtxEntry *e = &v->listing.entries[v->visible[i]];
+        if (name_is_selected(v, e->name)) {
+            char *p = atx_path_join(v->listing_path, e->name, NULL);
+            if (p) out[n++] = p;
+        }
+    }
+    if (count_out) *count_out = n;
+    return out;
+}
+
+void atx_file_view_select_path(AtxFileView *v, const char *path) {
+    if (!v || !path || !v->has_listing) return;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (size_t i = 0; i < v->nvis; i++) {
+        if (strcmp(v->listing.entries[v->visible[i]].name, base) == 0) {
+            view_set_focus_visible(v, (long)i, false, false);
+            view_scroll_to_index(v, (long)i);
+            return;
+        }
+    }
+}
+
+void atx_file_view_clear_selection(AtxFileView *v) {
+    if (!v) return;
+    bool had = v->selected && g_hash_table_size(v->selected) > 0;
+    g_hash_table_remove_all(v->selected);
+    g_clear_pointer(&v->focus_name, g_free);
+    v->anchor = -1;
+    if (had) g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+    gtk_widget_queue_draw(v->canvas);
+}
+
+void atx_file_view_select_all(AtxFileView *v) {
+    if (!v || !v->selected) return;
+    g_hash_table_remove_all(v->selected);
+    for (size_t i = 0; i < v->nvis; i++) {
+        const AtxEntry *e = &v->listing.entries[v->visible[i]];
+        g_hash_table_add(v->selected, g_strdup(e->name));
+    }
+    v->anchor = 0;
+    if (v->nvis > 0) {
+        const AtxEntry *e = &v->listing.entries[v->visible[0]];
+        g_free(v->focus_name);
+        v->focus_name = g_strdup(e->name);
+    }
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+    gtk_widget_queue_draw(v->canvas);
+}
+
+void atx_file_view_focus_first(AtxFileView *v) {
+    if (!v || v->nvis == 0) return;
+    view_set_focus_visible(v, 0, false, false);
+}
+
+static void atx_file_view_finalize(GObject *obj) {
+    AtxFileView *v = ATX_FILE_VIEW(obj);
+    if (v->has_listing) atx_dir_listing_free(&v->listing);
+    free(v->visible);
+    g_clear_pointer(&v->listing_path, g_free);
+    g_clear_pointer(&v->selected, g_hash_table_destroy);
+    g_clear_pointer(&v->focus_name, g_free);
+    g_clear_pointer(&v->filter, g_free);
+    g_clear_pointer(&v->home_dir, g_free);
+    view_extra_list_free(&v->fav_list);
+    view_extra_list_free(&v->rec_list);
+    g_clear_pointer(&v->layout, g_object_unref);
+    g_clear_pointer(&v->layout_small, g_object_unref);
+    g_clear_pointer(&v->layout_title, g_object_unref);
+    g_clear_pointer(&v->icons, g_hash_table_destroy);
+    g_clear_object(&v->icon_theme);
+    g_clear_pointer(&v->rename_old_path, g_free);
+    g_clear_pointer(&v->drag_path, g_free);
+    view_hover_timer_stop(v);
+    G_OBJECT_CLASS(atx_file_view_parent_class)->finalize(obj);
+}
+
+static void atx_file_view_init(AtxFileView *v) {
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(v), GTK_ORIENTATION_VERTICAL);
+    v->mode = ATX_VIEW_GRID;
+    v->icon_size = GRID_ICON_DEFAULT;
+    v->density = ATX_DENSITY_NORMAL;
+    v->sort_key = ATX_SORT_NAME;
+    v->anchor = -1;
+    v->hover_idx = -1;
+    v->extra_hover_section = -1;
+    v->extra_hover_idx = -1;
+    v->extra_sel_section = -1;
+    v->extra_sel_idx = -1;
+    v->hover_prev_valid = false;
+    v->hover_timer = 0;
+    v->selected = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    v->layout = gtk_widget_create_pango_layout(GTK_WIDGET(v), NULL);
+    v->layout_small = gtk_widget_create_pango_layout(GTK_WIDGET(v), NULL);
+    v->layout_title = gtk_widget_create_pango_layout(GTK_WIDGET(v), NULL);
+    {
+        PangoAttrList *attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs, pango_attr_scale_new(0.84));
+        pango_layout_set_attributes(v->layout_small, attrs);
+        pango_attr_list_unref(attrs);
+    }
+    {
+        PangoAttrList *attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs, pango_attr_scale_new(1.02));
+        pango_attr_list_insert(attrs,
+                               pango_attr_weight_new(PANGO_WEIGHT_SEMIBOLD));
+        pango_layout_set_attributes(v->layout_title, attrs);
+        pango_attr_list_unref(attrs);
+    }
+
+    v->header = gtk_drawing_area_new();
+    gtk_widget_set_size_request(v->header, -1, HEADER_H);
+    gtk_widget_add_events(v->header, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(v->header, "draw", G_CALLBACK(view_draw_header), v);
+    g_signal_connect(v->header, "button-press-event",
+                     G_CALLBACK(view_header_press), v);
+    gtk_box_pack_start(GTK_BOX(v), v->header, FALSE, FALSE, 0);
+
+    v->scrolled = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v->scrolled),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(v->scrolled, TRUE);
+
+    v->overlay = gtk_overlay_new();
+    v->canvas = gtk_drawing_area_new();
+    gtk_widget_set_can_focus(v->canvas, TRUE);
+    gtk_widget_add_events(v->canvas,
+                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                              GDK_KEY_PRESS_MASK | GDK_SCROLL_MASK |
+                              GDK_SMOOTH_SCROLL_MASK |
+                              GDK_POINTER_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK);
+    gtk_drag_source_set(v->canvas, 0, view_drag_targets,
+                        G_N_ELEMENTS(view_drag_targets),
+                        GDK_ACTION_MOVE | GDK_ACTION_COPY);
+    g_signal_connect(v->canvas, "draw", G_CALLBACK(view_draw_canvas), v);
+    g_signal_connect(v->canvas, "button-press-event",
+                     G_CALLBACK(view_button_press), v);
+    g_signal_connect(v->canvas, "key-press-event", G_CALLBACK(view_key_press),
+                     v);
+    g_signal_connect(v->canvas, "scroll-event", G_CALLBACK(view_scroll_event),
+                     v);
+    g_signal_connect(v->canvas, "size-allocate",
+                     G_CALLBACK(view_canvas_allocate), v);
+    g_signal_connect(v->canvas, "motion-notify-event",
+                     G_CALLBACK(view_motion_notify), v);
+    g_signal_connect(v->canvas, "button-release-event",
+                     G_CALLBACK(view_button_release), v);
+    g_signal_connect(v->canvas, "drag-data-get",
+                     G_CALLBACK(view_drag_data_get), v);
+    g_signal_connect(v->canvas, "drag-end", G_CALLBACK(view_drag_end), v);
+    g_signal_connect(v->canvas, "leave-notify-event",
+                     G_CALLBACK(view_leave_notify), v);
+    gtk_container_add(GTK_CONTAINER(v->overlay), v->canvas);
+
+    v->rename_entry = gtk_entry_new();
+    gtk_widget_set_halign(v->rename_entry, GTK_ALIGN_START);
+    gtk_widget_set_valign(v->rename_entry, GTK_ALIGN_START);
+    gtk_widget_set_no_show_all(v->rename_entry, TRUE);
+    gtk_widget_set_visible(v->rename_entry, FALSE);
+    g_signal_connect(v->rename_entry, "activate",
+                     G_CALLBACK(view_rename_activate), v);
+    g_signal_connect(v->rename_entry, "focus-out-event",
+                     G_CALLBACK(view_rename_focus_out), v);
+    g_signal_connect(v->rename_entry, "key-press-event",
+                     G_CALLBACK(view_rename_key), v);
+    gtk_overlay_add_overlay(GTK_OVERLAY(v->overlay), v->rename_entry);
+    gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(v->overlay),
+                                         v->rename_entry, FALSE);
+
+    gtk_container_add(GTK_CONTAINER(v->scrolled), v->overlay);
+    gtk_box_pack_start(GTK_BOX(v), v->scrolled, TRUE, TRUE, 0);
+}
+
+static void atx_file_view_class_init(AtxFileViewClass *klass) {
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    object_class->finalize = atx_file_view_finalize;
+    signals[SIG_ACTIVATE] =
+        g_signal_new("activate", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+    signals[SIG_SELECTION_CHANGED] =
+        g_signal_new("selection-changed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+    signals[SIG_SORT_CHANGED] =
+        g_signal_new("sort-changed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1,
+                     G_TYPE_INT);
+    signals[SIG_CONTEXT_MENU] =
+        g_signal_new("context-menu", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+                     G_TYPE_STRING, G_TYPE_DOUBLE, G_TYPE_DOUBLE);
+    signals[SIG_RENAME_COMMITTED] =
+        g_signal_new("rename-committed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING, G_TYPE_STRING);
+    signals[SIG_PIN_CLICKED] =
+        g_signal_new("pin-clicked", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1,
+                     G_TYPE_STRING);
+    signals[SIG_EXTRA_CONTEXT_MENU] =
+        g_signal_new("extra-context-menu", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 4,
+                     G_TYPE_STRING, G_TYPE_INT, G_TYPE_DOUBLE, G_TYPE_DOUBLE);
+}
+
+GtkWidget *atx_file_view_new(void) {
+    return g_object_new(ATX_TYPE_FILE_VIEW, NULL);
+}

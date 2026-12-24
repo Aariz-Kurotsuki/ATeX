@@ -84,16 +84,33 @@ static char *read_optional_file(const char *path, AtxError *err) {
         close(fd);
         return NULL;
     }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
+    /* Procfs reports st_size == 0 for /proc/self/mounts, so grow as needed
+     * up to the same hard limit instead of trusting st_size. */
+    size_t cap = st.st_size > 0 ? (size_t)st.st_size + 1 : 4096;
+    if (cap > PLACES_FILE_LIMIT + 1) cap = PLACES_FILE_LIMIT + 1;
+    char *buf = malloc(cap);
     if (!buf) {
         close(fd);
         atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
         return NULL;
     }
     size_t got = 0;
-    while (got < size) {
-        ssize_t n = read(fd, buf + got, size - got);
+    for (;;) {
+        if (got + 1 >= cap) {
+            if (cap >= PLACES_FILE_LIMIT + 1) break;
+            size_t ncap = cap * 2;
+            if (ncap > PLACES_FILE_LIMIT + 1) ncap = PLACES_FILE_LIMIT + 1;
+            char *nb = realloc(buf, ncap);
+            if (!nb) {
+                free(buf);
+                close(fd);
+                atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                return NULL;
+            }
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(fd, buf + got, cap - 1 - got);
         if (n < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -340,6 +357,35 @@ static int local_fs_type(const char *type) {
     return 0;
 }
 
+#if defined(__linux__)
+static bool path_has_prefix_dir(const char *path, const char *prefix) {
+    size_t n = strlen(prefix);
+    return strncmp(path, prefix, n) == 0 &&
+           (path[n] == '\0' || path[n] == '/');
+}
+
+/* Removable block device or user-media mount point. Pure sysfs/file check
+ * with no subprocesses or polling; missing files simply mean "not removable". */
+static bool mount_is_external(const char *source, const char *mp) {
+    if (path_has_prefix_dir(mp, "/media") ||
+        path_has_prefix_dir(mp, "/run/media") ||
+        path_has_prefix_dir(mp, "/mnt"))
+        return true;
+    if (!source || strncmp(source, "/dev/", 5) != 0) return false;
+    const char *base = strrchr(source, '/');
+    base = base ? base + 1 : source;
+    if (!base[0] || strchr(base, '/')) return false;
+    char syspath[256];
+    snprintf(syspath, sizeof syspath, "/sys/class/block/%s/removable", base);
+    int fd = open(syspath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char ch = 0;
+    ssize_t n = read(fd, &ch, 1);
+    close(fd);
+    return n == 1 && ch == '1';
+}
+#endif
+
 static int load_mounts(AtxPlaces *places, AtxError *err) {
 #if defined(__linux__)
     char *buf = read_optional_file("/proc/self/mounts", err);
@@ -348,6 +394,7 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
         buf = read_optional_file("/etc/mtab", err);
         if (!buf) return (err && err->code == ATX_ERR_NOMEM) ? -1 : 0;
     }
+    char *root_src = NULL;
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
@@ -367,20 +414,35 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
             size_t mplen = strlen(fields[1]);
             char *mp = decode_mount_field(fields[1], mplen, err);
             if (!mp) {
+                free(root_src);
                 free(buf);
                 return -1;
             }
-            if (mp[0] == '/' && strcmp(mp, "/") != 0) {
+            if (mp[0] == '/' && strcmp(mp, "/") == 0) {
+                /* Remember the root device so its btrfs subvolumes/bind
+                 * mounts (e.g. /home, /var/log) are not listed as disks. */
+                if (!root_src) root_src = dup_str(fields[0], err);
+                free(mp);
+            } else if (mp[0] == '/' && root_src &&
+                       strcmp(fields[0], root_src) == 0) {
+                free(mp);
+            } else if (mp[0] == '/') {
                 char *label = atx_path_basename_dup(mp, err);
                 if (!label) {
                     free(mp);
+                    free(root_src);
                     free(buf);
                     return -1;
                 }
+                bool ext = mount_is_external(fields[0], mp);
+                size_t before = places->count;
                 int rc = add_place(places, label, mp, ATX_PLACE_MOUNT, err);
+                if (rc == 0 && places->count > before)
+                    places->items[places->count - 1].external = ext;
                 free(label);
                 free(mp);
                 if (rc != 0) {
+                    free(root_src);
                     free(buf);
                     return -1;
                 }
@@ -390,6 +452,7 @@ static int load_mounts(AtxPlaces *places, AtxError *err) {
         }
         line = nl ? nl + 1 : NULL;
     }
+    free(root_src);
     free(buf);
 #else
     (void)places;

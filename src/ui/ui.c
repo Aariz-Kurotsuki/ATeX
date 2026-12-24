@@ -1,0 +1,5005 @@
+#define _DEFAULT_SOURCE
+#include "ui/ui.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <gtk/gtk.h>
+#include <gio/gio.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#include <X11/Xatom.h>
+#endif
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "core/config.h"
+#include "core/error.h"
+#include "core/paths.h"
+#include "core/theme.h"
+#include "fs/scan.h"
+#include "model/desc.h"
+#include "model/favrecent.h"
+#include "model/foldericons.h"
+#include "model/nav.h"
+#include "model/pins.h"
+#include "model/places.h"
+#include "model/sidebar.h"
+#include "ops/archive.h"
+#include "ops/ops.h"
+#include "status/status.h"
+#include "ui/fileview.h"
+#include "watch/watch.h"
+
+typedef struct {
+    AtxDirs dirs;
+    AtxConfig cfg;
+    AtxNav nav;
+    AtxPlaces places;
+    AtxDescriptionStore desc;
+    AtxPinStore pins;
+    AtxFavoriteStore fav;
+    AtxRecentStore recent;
+    AtxSidebarLayout sb_layout;
+    char *ctx_target;
+
+    GtkWidget *window;
+    GtkWidget *view;
+    GtkWidget *headerbar, *navrow, *cmdbar;
+    GtkWidget *tab_btn, *tab_icon, *tab_label, *add_btn;
+    GtkWidget *back_btn, *fwd_btn, *up_btn, *refresh_btn;
+    GtkWidget *crumb_scroll, *crumb_box, *loc_entry, *loc_button;
+    GtkWidget *loc_popover, *loc_list;
+    GtkWidget *search_entry;
+    GtkWidget *hidden_btn;
+    GtkWidget *view_btns[3];
+    GtkWidget *new_btn, *cut_btn, *copy_btn, *paste_btn, *rename_btn;
+    GtkWidget *delete_btn, *extract_btn;
+    GtkWidget *sort_btn, *view_btn, *filter_btn, *more_btn, *details_btn;
+    GtkWidget *hidden_item;
+    GtkWidget *sidebar;
+    GtkWidget *sidebar_scroll;
+    GtkWidget *paned;
+    GtkWidget *sb_drop_row;
+    guint sb_idle; /* deferred sidebar rebuild after a drop */
+    int sb_drop_mode; /* 0 none, 1 above, 2 below, 3 into */
+    int sb_pending_cat;
+    size_t sb_pending_idx;
+    GtkWidget *status_left, *status_right;
+    GtkWidget *context_menu;
+    GtkWidget *settings_dialog;
+    GtkWidget *settings_scale;
+    GtkWidget *settings_value;
+    GtkWidget *settings_theme_combo;
+    GtkWidget *settings_colors[8];
+    GtkWidget *settings_density_combo;
+    GtkWidget *settings_sidebar_scale;
+    GtkWidget *settings_sidebar_value;
+    GtkWidget *settings_view_combo;
+    GtkWidget *settings_hidden_check;
+    GtkWidget *settings_transparency_scale;
+    GtkWidget *settings_transparency_value;
+    GtkWidget *settings_blur_check;
+    bool settings_syncing;
+    bool blur_region_set;
+
+    char **clip_paths;
+    size_t clip_count;
+    bool clip_cut;
+
+    AtxWatch watch;
+    bool watch_open;
+    bool watch_manual;
+    GIOChannel *watch_channel;
+    guint watch_io_tag;
+    guint watch_timer_tag;
+    bool destroying;
+    bool syncing_filter;
+    bool syncing_hidden;
+    bool syncing_view;
+    bool home_full; /* Home opened from This PC: list all files, no quick access */
+} AtxUi;
+
+static void ui_reload(AtxUi *ui);
+static void ui_navigate_at(AtxUi *ui, const char *input);
+static void ui_navigate_at_home(AtxUi *ui, const char *input, bool full_home);
+static void ui_loc_popover_hide(AtxUi *ui);
+static void ui_loc_row_activated(GtkListBox *box, GtkListBoxRow *row,
+                                 gpointer data);
+static void ui_update_selection(AtxUi *ui);
+static void ui_show_error(AtxUi *ui, const AtxError *err);
+static void ui_delete_selected(AtxUi *ui, bool permanent);
+static void ui_menu_add(GtkWidget *menu, const char *label, GCallback cb,
+                        gpointer data);
+static void ui_menu_sep(GtkWidget *menu);
+static char *ui_single_selected_path(AtxUi *ui);
+static void ui_reload_css(const AtxUi *ui);
+static void ui_apply_appearance(AtxUi *ui);
+static void ui_apply_sidebar_width(AtxUi *ui);
+
+static char *display_for_path(const char *path, const char *home) {
+    if (!path) return g_strdup("");
+    if (home && strncmp(path, home, strlen(home)) == 0) {
+        const char *rest = path + strlen(home);
+        if (*rest == '\0') return g_strdup("Home");
+        if (*rest == '/') {
+            char *out = g_strconcat("Home", rest, NULL);
+            return out;
+        }
+    }
+    return g_strdup(path);
+}
+
+static void ui_set_status(AtxUi *ui, const char *left, const char *right) {
+    if (left && ui->status_left) gtk_label_set_text(GTK_LABEL(ui->status_left), left);
+    if (right && ui->status_right)
+        gtk_label_set_text(GTK_LABEL(ui->status_right), right);
+}
+
+static void ui_tag_dialog(GtkWidget *d) {
+    if (!d) return;
+    gtk_style_context_add_class(gtk_widget_get_style_context(d),
+                                "atex-dialog");
+}
+
+static void ui_show_message(AtxUi *ui, GtkMessageType type, const char *title,
+                            const char *text) {
+    GtkWidget *d = gtk_message_dialog_new(
+        (ui && ui->window) ? GTK_WINDOW(ui->window) : NULL,
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, type,
+        GTK_BUTTONS_OK, "%s", text);
+    ui_tag_dialog(d);
+    gtk_window_set_title(GTK_WINDOW(d), title);
+    gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+}
+
+static void ui_show_error(AtxUi *ui, const AtxError *err) {
+    const char *msg = (err && err->message[0])
+                          ? err->message
+                          : (err ? atx_error_code_name(err->code) : "Unknown error");
+    ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+}
+
+static void ui_publish_status(AtxUi *ui) {
+    if (!ui->nav.current) return;
+    AtxStatus st;
+    atx_status_init(&st);
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_status_collect(&st, &ui->dirs, ui->nav.current, &err) == 0) {
+        atx_error_clear(&err);
+        (void)atx_status_publish(&st, &ui->dirs, &err);
+    }
+    atx_status_clear(&st);
+}
+
+static const char *ui_selection_size_str(AtxUi *ui, size_t *count_out,
+                                         uint64_t *bytes_out) {
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; i++) {
+        AtxEntry e;
+        memset(&e, 0, sizeof e);
+        AtxError err;
+        atx_error_clear(&err);
+        if (atx_stat_path(paths[i], &e, &err) == 0) {
+            if (e.kind == ATX_KIND_FILE && e.stat_ok) bytes += e.size;
+            atx_entry_clear(&e);
+        }
+    }
+    g_strfreev(paths);
+    if (count_out) *count_out = n;
+    if (bytes_out) *bytes_out = bytes;
+    return NULL;
+}
+
+static void ui_format_size(uint64_t bytes, char *buf, size_t n) {
+    if (bytes < 1024) {
+        snprintf(buf, n, "%llu B", (unsigned long long)bytes);
+        return;
+    }
+    static const char *units[] = {"KB", "MB", "GB", "TB", "PB"};
+    double v = (double)bytes / 1024.0;
+    size_t u = 0;
+    while (v >= 1024.0 && u + 1 < sizeof units / sizeof units[0]) {
+        v /= 1024.0;
+        u++;
+    }
+    snprintf(buf, n, "%.1f %s", v, units[u]);
+}
+
+static char *ui_single_selected_path(AtxUi *ui) {
+    if (!ui || !ui->view) return NULL;
+    size_t n = 0;
+    char **paths =
+        atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    char *out = (n == 1 && paths && paths[0]) ? g_strdup(paths[0]) : NULL;
+    g_strfreev(paths);
+    return out;
+}
+
+static void ui_update_selection(AtxUi *ui) {
+    size_t sel_n = 0;
+    uint64_t sel_bytes = 0;
+    (void)ui_selection_size_str(ui, &sel_n, &sel_bytes);
+    const AtxDirListing *l = atx_file_view_get_listing(ATX_FILE_VIEW(ui->view));
+    size_t total = l ? l->count : 0;
+    size_t shown = atx_file_view_visible_count(ATX_FILE_VIEW(ui->view));
+    const char *filter = gtk_entry_get_text(GTK_ENTRY(ui->search_entry));
+    char buf[256];
+    if (filter && filter[0])
+        snprintf(buf, sizeof buf, "%zu of %zu items", shown, total);
+    else
+        snprintf(buf, sizeof buf, "%zu item%s", shown, shown == 1 ? "" : "s");
+    if (sel_n > 0) {
+        char sz[48];
+        ui_format_size(sel_bytes, sz, sizeof sz);
+        size_t used = strlen(buf);
+        snprintf(buf + used, sizeof buf - used, "   |   %zu selected (%s)",
+                 sel_n, sz);
+    }
+    gtk_label_set_text(GTK_LABEL(ui->status_left), buf);
+    bool has_sel = sel_n > 0;
+    if (ui->cut_btn) gtk_widget_set_sensitive(ui->cut_btn, has_sel);
+    if (ui->copy_btn) gtk_widget_set_sensitive(ui->copy_btn, has_sel);
+    if (ui->rename_btn) gtk_widget_set_sensitive(ui->rename_btn, has_sel);
+    if (ui->delete_btn) gtk_widget_set_sensitive(ui->delete_btn, has_sel);
+    if (ui->extract_btn) {
+        char *one = ui_single_selected_path(ui);
+        bool can_extract = one && atx_archive_is_supported(one);
+        gtk_widget_set_sensitive(ui->extract_btn, can_extract);
+        g_free(one);
+    }
+}
+
+/* ---------------- watch ---------------- */
+
+static void ui_watch_stop(AtxUi *ui) {
+    if (ui->watch_timer_tag) {
+        g_source_remove(ui->watch_timer_tag);
+        ui->watch_timer_tag = 0;
+    }
+    if (ui->watch_io_tag) {
+        g_source_remove(ui->watch_io_tag);
+        ui->watch_io_tag = 0;
+    }
+    if (ui->watch_channel) {
+        g_io_channel_unref(ui->watch_channel);
+        ui->watch_channel = NULL;
+    }
+    if (ui->watch_open) {
+        atx_watch_close(&ui->watch);
+        ui->watch_open = false;
+    }
+}
+
+static gboolean ui_watch_timer(gpointer data);
+static gboolean ui_watch_io(GIOChannel *source, GIOCondition cond,
+                            gpointer data);
+
+static void ui_watch_schedule(AtxUi *ui) {
+    if (!ui->watch_open) return;
+    if (ui->watch_timer_tag) {
+        g_source_remove(ui->watch_timer_tag);
+        ui->watch_timer_tag = 0;
+    }
+    int tmo = atx_watch_poll_timeout_ms(&ui->watch);
+    if (tmo >= 0) ui->watch_timer_tag = g_timeout_add((guint)tmo, ui_watch_timer, ui);
+}
+
+static gboolean ui_watch_timer(gpointer data) {
+    AtxUi *ui = data;
+    ui->watch_timer_tag = 0;
+    if (!ui->watch_open || ui->destroying) return G_SOURCE_REMOVE;
+    AtxWatchEvent ev;
+    if (atx_watch_take_refresh(&ui->watch, &ev)) {
+        bool stale = ev.stale;
+        if (stale) {
+            char *reason = g_strdup(atx_watch_fallback_reason(&ui->watch));
+            ui_watch_stop(ui);
+            ui->watch_manual = true;
+            char msg[256];
+            snprintf(msg, sizeof msg, "Watch unavailable: %s — use Refresh",
+                     reason && reason[0] ? reason : "may be stale");
+            g_free(reason);
+            ui_set_status(ui, NULL, msg);
+        }
+        ui_reload(ui);
+        if (!stale) ui_watch_schedule(ui);
+    } else {
+        ui_watch_schedule(ui);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean ui_watch_io(GIOChannel *source, GIOCondition cond,
+                            gpointer data) {
+    (void)source;
+    (void)cond;
+    AtxUi *ui = data;
+    if (!ui->watch_open || ui->destroying) return G_SOURCE_REMOVE;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_watch_read(&ui->watch, &err) < 0) {
+        ui_watch_stop(ui);
+        ui->watch_manual = true;
+        ui_set_status(ui, NULL, "Watch unavailable — use Refresh");
+        ui_reload(ui);
+        return G_SOURCE_REMOVE;
+    }
+    ui_watch_schedule(ui);
+    return G_SOURCE_CONTINUE;
+}
+
+static void ui_watch_start(AtxUi *ui) {
+    ui_watch_stop(ui);
+    ui->watch_manual = false;
+    if (!ui->cfg.watch || !ui->nav.current) {
+        ui->watch_manual = true;
+        return;
+    }
+    AtxWatchOptions o;
+    atx_watch_options_init(&o);
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_watch_open(&ui->watch, ui->nav.current, &o, &err) != 0) {
+        ui->watch_manual = true;
+        ui_set_status(ui, NULL, "Watch unavailable — use Refresh");
+        return;
+    }
+    if (!atx_watch_is_available(&ui->watch)) {
+        char *reason = g_strdup(atx_watch_fallback_reason(&ui->watch));
+        atx_watch_close(&ui->watch);
+        ui->watch_manual = true;
+        char msg[256];
+        snprintf(msg, sizeof msg, "Manual refresh (%s)",
+                 reason && reason[0] ? reason : "watch unavailable");
+        g_free(reason);
+        ui_set_status(ui, NULL, msg);
+        return;
+    }
+    ui->watch_open = true;
+    int fd = atx_watch_fd(&ui->watch);
+    if (fd >= 0) {
+        ui->watch_channel = g_io_channel_unix_new(fd);
+        ui->watch_io_tag = g_io_add_watch(
+            ui->watch_channel, G_IO_IN | G_IO_HUP | G_IO_ERR, ui_watch_io, ui);
+        ui_set_status(ui, NULL, "Watching folder");
+    }
+}
+
+/* ---------------- navigation ---------------- */
+
+static void ui_update_nav_buttons(AtxUi *ui) {
+    gtk_widget_set_sensitive(ui->back_btn, atx_nav_can_back(&ui->nav));
+    gtk_widget_set_sensitive(ui->fwd_btn, atx_nav_can_forward(&ui->nav));
+    bool at_root = ui->nav.current && strcmp(ui->nav.current, "/") == 0;
+    gtk_widget_set_sensitive(ui->up_btn, ui->nav.current && !at_root);
+}
+
+static void ui_crumb_clicked(GtkButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(btn), "atx-path");
+    if (path) ui_navigate_at(ui, path);
+}
+
+static void ui_build_breadcrumbs(AtxUi *ui) {
+    GList *children = gtk_container_get_children(GTK_CONTAINER(ui->crumb_box));
+    for (GList *l = children; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(children);
+    GtkWidget *home = gtk_button_new_from_icon_name("user-home-symbolic",
+                                                    GTK_ICON_SIZE_MENU);
+    gtk_button_set_relief(GTK_BUTTON(home), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(home, "Home");
+    g_object_set_data_full(G_OBJECT(home), "atx-path",
+                           g_strdup(ui->dirs.home), g_free);
+    g_signal_connect(home, "clicked", G_CALLBACK(ui_crumb_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(ui->crumb_box), home, FALSE, FALSE, 0);
+    AtxBreadcrumb crumbs;
+    AtxError err;
+    atx_error_clear(&err);
+    if (!ui->nav.current ||
+        atx_breadcrumb_build(ui->nav.current, &crumbs, &err) != 0) {
+        gtk_widget_show_all(ui->crumb_box);
+        return;
+    }
+    size_t start = 0;
+    if (ui->dirs.home) {
+        for (size_t i = 0; i < crumbs.count; i++) {
+            if (crumbs.items[i].path &&
+                strcmp(crumbs.items[i].path, ui->dirs.home) == 0) {
+                start = i;
+                break;
+            }
+        }
+    }
+    for (size_t i = start; i < crumbs.count; i++) {
+        GtkWidget *sep = gtk_label_new("\xe2\x80\xba");
+        gtk_style_context_add_class(gtk_widget_get_style_context(sep),
+                                    "dim-label");
+        gtk_box_pack_start(GTK_BOX(ui->crumb_box), sep, FALSE, FALSE, 4);
+        const char *label = crumbs.items[i].label;
+        if (i == start && start > 0) label = "Home";
+        GtkWidget *btn = gtk_button_new_with_label(label ? label : "/");
+        gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+        gtk_widget_set_tooltip_text(btn, crumbs.items[i].path);
+        g_object_set_data_full(G_OBJECT(btn), "atx-path",
+                               g_strdup(crumbs.items[i].path), g_free);
+        g_signal_connect(btn, "clicked", G_CALLBACK(ui_crumb_clicked), ui);
+        gtk_box_pack_start(GTK_BOX(ui->crumb_box), btn, FALSE, FALSE, 0);
+    }
+    gtk_widget_show_all(ui->crumb_box);
+    atx_breadcrumb_free(&crumbs);
+}
+
+static const char *ui_folder_label(AtxUi *ui, const char *path) {
+    if (!path) return "Home";
+    if (ui->dirs.home && strcmp(path, ui->dirs.home) == 0) return "Home";
+    if (strcmp(path, "/") == 0) return "Filesystem";
+    const char *base = strrchr(path, '/');
+    return (base && base[1]) ? base + 1 : path;
+}
+
+static void ui_update_title(AtxUi *ui) {
+    const char *label = ui_folder_label(ui, ui->nav.current);
+    char title[600];
+    snprintf(title, sizeof title, "%s - ATEX", display_for_path(ui->nav.current, ui->dirs.home));
+    gtk_window_set_title(GTK_WINDOW(ui->window), title);
+    if (ui->tab_label) gtk_label_set_text(GTK_LABEL(ui->tab_label), label);
+    if (ui->tab_icon) {
+        const char *icon = NULL;
+        if (ui->nav.current && ui->dirs.home &&
+            strcmp(ui->nav.current, ui->dirs.home) == 0) {
+            icon = "user-home-symbolic";
+        } else if (ui->nav.current) {
+            const char *slash = strrchr(ui->nav.current, '/');
+            const char *base = (slash && slash[1]) ? slash + 1 : ui->nav.current;
+            icon = atx_folder_symbolic_icon_for_name(base);
+        }
+        if (!icon) icon = "folder-symbolic";
+        gtk_image_set_from_icon_name(GTK_IMAGE(ui->tab_icon), icon,
+                                     GTK_ICON_SIZE_MENU);
+    }
+    if (ui->search_entry) {
+        char ph[256];
+        snprintf(ph, sizeof ph, "Search %.160s", label);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(ui->search_entry), ph);
+    }
+}
+
+/* Highlight the sidebar row for the current folder (if one matches). */
+static void ui_sync_sidebar(AtxUi *ui) {
+    if (!ui->sidebar || !ui->nav.current) return;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->sidebar));
+    GtkListBoxRow *match = NULL;
+    bool cur_is_home = ui->dirs.home &&
+                       strcmp(ui->nav.current, ui->dirs.home) == 0;
+    for (GList *l = rows; l; l = l->next) {
+        GtkListBoxRow *row = GTK_LIST_BOX_ROW(l->data);
+        const char *p = g_object_get_data(G_OBJECT(row), "atx-path");
+        if (!p || strcmp(p, ui->nav.current) != 0) continue;
+        if (cur_is_home) {
+            bool full = g_object_get_data(G_OBJECT(row), "atx-home-full") != NULL;
+            if (full != ui->home_full) continue;
+        }
+        match = row;
+        break;
+    }
+    if (match) gtk_list_box_select_row(GTK_LIST_BOX(ui->sidebar), match);
+    else gtk_list_box_unselect_all(GTK_LIST_BOX(ui->sidebar));
+    g_list_free(rows);
+}
+
+static bool ui_home_quick(const AtxUi *ui) {
+    return ui->dirs.home && ui->nav.current &&
+           strcmp(ui->nav.current, ui->dirs.home) == 0 && !ui->home_full;
+}
+
+/* Home/Main Menu always stays on Grid; layout controls apply elsewhere. */
+static void ui_update_view_controls(AtxUi *ui) {
+    bool forced = ui_home_quick(ui);
+    if (ui->view_btn) gtk_widget_set_sensitive(ui->view_btn, !forced);
+    if (ui->details_btn) gtk_widget_set_sensitive(ui->details_btn, !forced);
+    AtxViewMode mode = forced ? ATX_VIEW_GRID : ui->cfg.view;
+    GtkWidget *it = ui->view_btns[(int)mode];
+    if (it) {
+        ui->syncing_view = true;
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(it), TRUE);
+        ui->syncing_view = false;
+    }
+}
+
+static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
+    const char *new_path = listing->path;
+    const char *old_path = atx_file_view_get_path(ATX_FILE_VIEW(ui->view));
+    if (!old_path || strcmp(old_path, new_path) != 0)
+        atx_file_view_clear_selection(ATX_FILE_VIEW(ui->view));
+    atx_file_view_set_filter(ATX_FILE_VIEW(ui->view),
+                             gtk_entry_get_text(GTK_ENTRY(ui->search_entry)));
+    bool is_home = ui->dirs.home && new_path &&
+                   strcmp(new_path, ui->dirs.home) == 0;
+    bool quick = is_home && !ui->home_full;
+    atx_file_view_set_quick_access(ATX_FILE_VIEW(ui->view), quick);
+    atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view),
+                                quick ? ATX_VIEW_GRID : ui->cfg.view);
+    atx_file_view_set_listing(ATX_FILE_VIEW(ui->view), listing);
+    ui_update_view_controls(ui);
+    ui_update_title(ui);
+    ui_update_nav_buttons(ui);
+    ui_build_breadcrumbs(ui);
+    ui_sync_sidebar(ui);
+    ui_update_selection(ui);
+    ui_publish_status(ui);
+}
+
+static void ui_reload(AtxUi *ui) {
+    if (!ui->nav.current) return;
+    AtxListOptions opts;
+    atx_list_options_init(&opts);
+    opts.show_hidden = ui->cfg.show_hidden;
+    opts.sort_key = ui->cfg.sort_key;
+    opts.sort_descending = ui->cfg.sort_descending;
+    AtxDirListing listing;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_dir_scan(ui->nav.current, &opts, &listing, &err) != 0) {
+        if (!ui->destroying) ui_show_error(ui, &err);
+        return;
+    }
+    ui_install_listing(ui, &listing);
+}
+
+static char *ui_resolve_input(AtxUi *ui, const char *input, AtxError *err) {
+    char *expanded = atx_path_expand_home(input, ui->dirs.home, err);
+    if (!expanded) return NULL;
+    char *joined = NULL;
+    if (expanded[0] == '/') {
+        joined = expanded;
+    } else {
+        const char *base = ui->nav.current;
+        char cwd[4096];
+        if (!base) {
+            if (!getcwd(cwd, sizeof cwd)) {
+                int e = errno;
+                free(expanded);
+                atx_error_set_errno(err, ATX_ERR_IO, e, ".");
+                return NULL;
+            }
+            base = cwd;
+        }
+        joined = atx_path_join(base, expanded, err);
+        free(expanded);
+    }
+    if (!joined) return NULL;
+    char *norm = atx_path_normalize(joined, err);
+    free(joined);
+    return norm;
+}
+
+static void ui_navigate_at_home(AtxUi *ui, const char *input,
+                                bool full_home) {
+    if (!input || !input[0]) return;
+    AtxError err;
+    atx_error_clear(&err);
+    char *abs = ui_resolve_input(ui, input, &err);
+    if (!abs) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    AtxListOptions opts;
+    atx_list_options_init(&opts);
+    opts.show_hidden = ui->cfg.show_hidden;
+    opts.sort_key = ui->cfg.sort_key;
+    opts.sort_descending = ui->cfg.sort_descending;
+    AtxDirListing listing;
+    if (atx_dir_scan(abs, &opts, &listing, &err) != 0) {
+        ui_show_error(ui, &err);
+        free(abs);
+        return;
+    }
+    if (atx_nav_go(&ui->nav, abs, &err) != 0) {
+        atx_dir_listing_free(&listing);
+        ui_show_error(ui, &err);
+        free(abs);
+        return;
+    }
+    free(abs);
+    ui->home_full = full_home;
+    ui_loc_popover_hide(ui);
+    gtk_widget_set_visible(ui->loc_entry, FALSE);
+    gtk_widget_set_visible(ui->crumb_scroll, TRUE);
+    ui->syncing_filter = true;
+    gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+    ui->syncing_filter = false;
+    atx_file_view_set_filter(ATX_FILE_VIEW(ui->view), "");
+    ui_install_listing(ui, &listing);
+    ui_watch_start(ui);
+}
+
+static void ui_navigate_at(AtxUi *ui, const char *input) {
+    ui_navigate_at_home(ui, input, false);
+}
+
+static void ui_nav_back(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    ui->home_full = false;
+    AtxError err;
+    atx_error_clear(&err);
+    int r = atx_nav_back(&ui->nav, &err);
+    if (r < 0) {
+        ui_show_error(ui, &err);
+    } else if (r > 0) {
+        ui->syncing_filter = true;
+        gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+        ui->syncing_filter = false;
+        ui_reload(ui);
+        ui_watch_start(ui);
+    }
+}
+
+static void ui_nav_forward(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    ui->home_full = false;
+    AtxError err;
+    atx_error_clear(&err);
+    int r = atx_nav_forward(&ui->nav, &err);
+    if (r < 0) {
+        ui_show_error(ui, &err);
+    } else if (r > 0) {
+        ui->syncing_filter = true;
+        gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+        ui->syncing_filter = false;
+        ui_reload(ui);
+        ui_watch_start(ui);
+    }
+}
+
+static void ui_nav_up(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    ui->home_full = false;
+    AtxError err;
+    atx_error_clear(&err);
+    int r = atx_nav_up(&ui->nav, &err);
+    if (r < 0) {
+        ui_show_error(ui, &err);
+    } else if (r > 0) {
+        ui->syncing_filter = true;
+        gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+        ui->syncing_filter = false;
+        ui_reload(ui);
+        ui_watch_start(ui);
+    }
+}
+
+static void ui_refresh(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_reload(data);
+}
+
+static void ui_location_submit(GtkEntry *entry, gpointer data);
+
+static void ui_loc_popover_hide(AtxUi *ui) {
+    if (ui && ui->loc_popover && gtk_widget_get_visible(ui->loc_popover))
+        gtk_popover_popdown(GTK_POPOVER(ui->loc_popover));
+}
+
+static void ui_loc_suggestion_clear(AtxUi *ui) {
+    if (!ui || !ui->loc_list) return;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->loc_list));
+    for (GList *l = rows; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(rows);
+}
+
+static void ui_loc_build_suggest(AtxUi *ui) {
+    ui->loc_popover = gtk_popover_new(ui->loc_entry);
+    gtk_popover_set_modal(GTK_POPOVER(ui->loc_popover), FALSE);
+    gtk_popover_set_position(GTK_POPOVER(ui->loc_popover), GTK_POS_BOTTOM);
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sw),
+                                                     TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(sw), 240);
+    gtk_widget_set_size_request(sw, 360, -1);
+    ui->loc_list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(ui->loc_list),
+                                    GTK_SELECTION_SINGLE);
+    gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(ui->loc_list), TRUE);
+    g_signal_connect(ui->loc_list, "row-activated",
+                     G_CALLBACK(ui_loc_row_activated), ui);
+    gtk_container_add(GTK_CONTAINER(sw), ui->loc_list);
+    gtk_container_add(GTK_CONTAINER(ui->loc_popover), sw);
+    gtk_widget_show_all(sw);
+}
+
+static void ui_loc_apply_row(AtxUi *ui, GtkListBoxRow *row, bool navigate) {
+    const char *path = g_object_get_data(G_OBJECT(row), "atx-suggest");
+    if (!path) return;
+    gtk_entry_set_text(GTK_ENTRY(ui->loc_entry), path);
+    ui_loc_popover_hide(ui);
+    if (navigate) {
+        ui_location_submit(GTK_ENTRY(ui->loc_entry), ui);
+    } else {
+        gtk_widget_grab_focus(ui->loc_entry);
+        gtk_editable_set_position(GTK_EDITABLE(ui->loc_entry), -1);
+    }
+}
+
+static void ui_loc_row_activated(GtkListBox *box, GtkListBoxRow *row,
+                                 gpointer data) {
+    (void)box;
+    AtxUi *ui = data;
+    if (row) ui_loc_apply_row(ui, row, true);
+}
+
+static gint ui_loc_cmp(gconstpointer a, gconstpointer b) {
+    return g_ascii_strcasecmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Build path suggestions for the typed location under the entry. Only
+ * directories are suggested; hidden folders appear when the prefix starts
+ * with '.' or Show hidden files is on. */
+static void ui_loc_update_suggest(AtxUi *ui, const char *text) {
+    if (!ui->loc_popover || !ui->loc_entry ||
+        !gtk_widget_get_visible(ui->loc_entry) || !text || !text[0]) {
+        ui_loc_popover_hide(ui);
+        return;
+    }
+    char *typed_dir = NULL;
+    char *scan_dir = NULL;
+    const char *base = "";
+    bool absolute = text[0] == '/' || strcmp(text, "~") == 0 ||
+                    strncmp(text, "~/", 2) == 0;
+    if (strcmp(text, "~") == 0) {
+        typed_dir = g_strdup("~/");
+        base = "";
+    } else {
+        const char *slash = strrchr(text, '/');
+        if (slash) {
+            typed_dir = g_strndup(text, (size_t)(slash - text) + 1);
+            base = slash + 1;
+        } else {
+            typed_dir = g_strdup("");
+            base = text;
+        }
+    }
+    AtxError err;
+    atx_error_clear(&err);
+    if (absolute) {
+        scan_dir = atx_path_expand_home(typed_dir, ui->dirs.home, &err);
+    } else if (!typed_dir[0]) {
+        char cwd[4096];
+        const char *base_abs = ui->nav.current;
+        if (!base_abs && !getcwd(cwd, sizeof cwd)) base_abs = NULL;
+        if (!base_abs) base_abs = ui->dirs.home ? ui->dirs.home : "/";
+        scan_dir = g_strdup(base_abs);
+    } else {
+        char cwd[4096];
+        const char *base_abs = ui->nav.current;
+        if (!base_abs && !getcwd(cwd, sizeof cwd)) base_abs = NULL;
+        if (!base_abs) base_abs = ui->dirs.home ? ui->dirs.home : "/";
+        size_t tl = strlen(typed_dir);
+        if (tl > 1 && typed_dir[tl - 1] == '/')
+            typed_dir[tl - 1] = '\0';
+        scan_dir = g_build_filename(base_abs, typed_dir, NULL);
+    }
+    if (!scan_dir) {
+        g_free(typed_dir);
+        ui_loc_popover_hide(ui);
+        return;
+    }
+
+    GPtrArray *sugs = g_ptr_array_new_with_free_func(g_free);
+    DIR *d = opendir(scan_dir);
+    if (d) {
+        size_t blen = strlen(base);
+        bool allow_hidden = ui->cfg.show_hidden || (blen > 0 && base[0] == '.');
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            const char *name = de->d_name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+            if (name[0] == '.' && !allow_hidden) continue;
+            if (blen > 0 && g_ascii_strncasecmp(name, base, blen) != 0)
+                continue;
+            char *full = g_build_filename(scan_dir, name, NULL);
+            struct stat st;
+            bool is_dir = full && stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+            g_free(full);
+            if (!is_dir) continue;
+            g_ptr_array_add(sugs, g_strdup_printf("%s%s/", typed_dir, name));
+            if (sugs->len >= 64) break;
+        }
+        closedir(d);
+    }
+    g_free(scan_dir);
+    g_free(typed_dir);
+
+    ui_loc_suggestion_clear(ui);
+    if (sugs->len == 0) {
+        g_ptr_array_free(sugs, TRUE);
+        ui_loc_popover_hide(ui);
+        return;
+    }
+    g_ptr_array_sort(sugs, ui_loc_cmp);
+    guint n = sugs->len > 12 ? 12 : sugs->len;
+    for (guint i = 0; i < n; i++) {
+        const char *sug = g_ptr_array_index(sugs, i);
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *lbl = gtk_label_new(sug);
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_margin_start(lbl, 8);
+        gtk_widget_set_margin_end(lbl, 8);
+        gtk_widget_set_margin_top(lbl, 5);
+        gtk_widget_set_margin_bottom(lbl, 5);
+        gtk_container_add(GTK_CONTAINER(row), lbl);
+        g_object_set_data_full(G_OBJECT(row), "atx-suggest", g_strdup(sug),
+                               g_free);
+        gtk_widget_show_all(row);
+        gtk_container_add(GTK_CONTAINER(ui->loc_list), row);
+    }
+    g_ptr_array_free(sugs, TRUE);
+
+    if (!gtk_widget_get_visible(ui->loc_popover))
+        gtk_popover_popup(GTK_POPOVER(ui->loc_popover));
+    else
+        gtk_widget_queue_resize(ui->loc_popover);
+    gtk_widget_grab_focus(ui->loc_entry);
+}
+
+static void ui_location_changed(GtkEntry *entry, gpointer data) {
+    AtxUi *ui = data;
+    ui_loc_update_suggest(ui, gtk_entry_get_text(entry));
+}
+
+static void ui_loc_move_selection(AtxUi *ui, bool down) {
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->loc_list));
+    guint n = g_list_length(rows);
+    if (n == 0) {
+        g_list_free(rows);
+        return;
+    }
+    GtkListBoxRow *sel =
+        gtk_list_box_get_selected_row(GTK_LIST_BOX(ui->loc_list));
+    int idx = -1;
+    for (guint i = 0; i < n; i++) {
+        if (g_list_nth_data(rows, i) == sel) {
+            idx = (int)i;
+            break;
+        }
+    }
+    int nidx = down ? (idx + 1 < (int)n ? idx + 1 : 0)
+                    : (idx <= 0 ? (int)n - 1 : idx - 1);
+    gtk_list_box_select_row(GTK_LIST_BOX(ui->loc_list),
+                            GTK_LIST_BOX_ROW(g_list_nth_data(rows, nidx)));
+    g_list_free(rows);
+}
+
+static GtkListBoxRow *ui_loc_first_row(AtxUi *ui) {
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->loc_list));
+    GtkListBoxRow *row = rows ? GTK_LIST_BOX_ROW(rows->data) : NULL;
+    g_list_free(rows);
+    return row;
+}
+
+static void ui_location_submit(GtkEntry *entry, gpointer data) {
+    AtxUi *ui = data;
+    ui_loc_popover_hide(ui);
+    const char *text = gtk_entry_get_text(entry);
+    if (!text || !text[0]) {
+        gtk_widget_set_visible(ui->loc_entry, FALSE);
+        gtk_widget_set_visible(ui->crumb_scroll, TRUE);
+        return;
+    }
+    char *copy = g_strdup(text);
+    gtk_widget_set_visible(ui->loc_entry, FALSE);
+    gtk_widget_set_visible(ui->crumb_scroll, TRUE);
+    ui_navigate_at(ui, copy);
+    g_free(copy);
+}
+
+static gboolean ui_location_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w;
+    AtxUi *ui = data;
+    bool pop = ui->loc_popover && gtk_widget_get_visible(ui->loc_popover);
+    if (pop && (ev->keyval == GDK_KEY_Down || ev->keyval == GDK_KEY_Up)) {
+        ui_loc_move_selection(ui, ev->keyval == GDK_KEY_Down);
+        return TRUE;
+    }
+    if (pop && ev->keyval == GDK_KEY_Tab) {
+        GtkListBoxRow *row =
+            gtk_list_box_get_selected_row(GTK_LIST_BOX(ui->loc_list));
+        if (!row) row = ui_loc_first_row(ui);
+        if (row) {
+            ui_loc_apply_row(ui, row, false);
+            return TRUE;
+        }
+    }
+    if (pop &&
+        (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter)) {
+        GtkListBoxRow *row =
+            gtk_list_box_get_selected_row(GTK_LIST_BOX(ui->loc_list));
+        if (row) {
+            ui_loc_apply_row(ui, row, true);
+            return TRUE;
+        }
+    }
+    if (ev->keyval == GDK_KEY_Escape) {
+        if (pop) {
+            ui_loc_popover_hide(ui);
+            return TRUE;
+        }
+        gtk_widget_set_visible(ui->loc_entry, FALSE);
+        gtk_widget_set_visible(ui->crumb_scroll, TRUE);
+        gtk_widget_grab_focus(ui->view);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void ui_location_edit(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    ui_loc_popover_hide(ui);
+    gtk_entry_set_text(GTK_ENTRY(ui->loc_entry), ui->nav.current ? ui->nav.current : "");
+    gtk_widget_set_visible(ui->crumb_scroll, FALSE);
+    gtk_widget_set_visible(ui->loc_entry, TRUE);
+    gtk_widget_grab_focus(ui->loc_entry);
+    gtk_editable_select_region(GTK_EDITABLE(ui->loc_entry), 0, -1);
+}
+
+/* Clicking empty space anywhere on the breadcrumb bar turns it into the
+ * editable location entry, so the pencil button is optional. */
+static gboolean ui_addr_bar_press(GtkWidget *widget, GdkEventButton *ev,
+                                  gpointer data) {
+    (void)widget;
+    if (ev->type != GDK_BUTTON_PRESS || ev->button != 1) return FALSE;
+    ui_location_edit(NULL, data);
+    return TRUE;
+}
+
+static void ui_filter_changed(GtkEditable *editable, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->syncing_filter) return;
+    const char *text = gtk_entry_get_text(GTK_ENTRY(editable));
+    atx_file_view_set_filter(ATX_FILE_VIEW(ui->view), text);
+    ui_update_selection(ui);
+}
+
+/* ---------------- selection / activation ---------------- */
+
+static void ui_activate_path(AtxUi *ui, const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        ui_navigate_at(ui, path);
+        return;
+    }
+    GError *gerr = NULL;
+    char *uri = g_filename_to_uri(path, NULL, &gerr);
+    if (!uri) {
+        if (gerr) {
+            AtxError err;
+            atx_error_set(&err, ATX_ERR_IO, "%s", gerr->message);
+            ui_show_error(ui, &err);
+            g_error_free(gerr);
+        }
+        return;
+    }
+    if (!g_app_info_launch_default_for_uri(uri, NULL, &gerr)) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "Cannot open %s: %s", path,
+                 gerr ? gerr->message : "no default application");
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+        if (gerr) g_error_free(gerr);
+    } else {
+        AtxError rerr;
+        atx_error_clear(&rerr);
+        if (atx_recent_add(&ui->recent, &ui->dirs, path, &rerr) == 0)
+            atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+    }
+    g_free(uri);
+}
+
+static void ui_on_activate(AtxFileView *view, const char *path, gpointer data) {
+    (void)view;
+    ui_activate_path(data, path);
+}
+
+static void ui_on_selection_changed(AtxFileView *view, gpointer data) {
+    (void)view;
+    ui_update_selection(data);
+}
+
+static void ui_on_sort_changed(AtxFileView *view, int sort_key, gpointer data) {
+    (void)view;
+    AtxUi *ui = data;
+    AtxSortKey key = (AtxSortKey)sort_key;
+    if (key == ui->cfg.sort_key)
+        ui->cfg.sort_descending = !ui->cfg.sort_descending;
+    else {
+        ui->cfg.sort_key = key;
+        ui->cfg.sort_descending = false;
+    }
+    atx_file_view_set_sort(ATX_FILE_VIEW(ui->view), ui->cfg.sort_key,
+                           ui->cfg.sort_descending);
+    ui_reload(ui);
+}
+
+/* ---------------- operations ---------------- */
+
+static void ui_clear_clipboard(AtxUi *ui) {
+    for (size_t i = 0; i < ui->clip_count; i++) g_free(ui->clip_paths[i]);
+    g_free(ui->clip_paths);
+    ui->clip_paths = NULL;
+    ui->clip_count = 0;
+    ui->clip_cut = false;
+}
+
+static void ui_set_clipboard(AtxUi *ui, bool cut) {
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    if (n == 0) {
+        g_strfreev(paths);
+        return;
+    }
+    ui_clear_clipboard(ui);
+    ui->clip_paths = paths;
+    ui->clip_count = n;
+    ui->clip_cut = cut;
+    GString *text = g_string_new(NULL);
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) g_string_append_c(text, '\n');
+        g_string_append(text, ui->clip_paths[i]);
+    }
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+                           text->str, (gint)text->len);
+    g_string_free(text, TRUE);
+    ui_set_status(ui, NULL, cut ? "Cut to clipboard" : "Copied to clipboard");
+}
+
+static void ui_copy_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_set_clipboard(data, false);
+}
+
+static void ui_cut_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_set_clipboard(data, true);
+}
+
+static char *ui_input_dialog(AtxUi *ui, const char *title, const char *prompt,
+                             const char *initial) {
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        title, GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
+        GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
+    ui_tag_dialog(d);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 10);
+    GtkWidget *lbl = gtk_label_new(prompt);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    GtkWidget *entry = gtk_entry_new();
+    if (initial) gtk_entry_set_text(GTK_ENTRY(entry), initial);
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(area), box);
+    gtk_widget_show_all(d);
+    char *result = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+        const char *t = gtk_entry_get_text(GTK_ENTRY(entry));
+        if (t && t[0]) result = g_strdup(t);
+    }
+    gtk_widget_destroy(d);
+    return result;
+}
+
+static bool ui_valid_name(const char *name) {
+    if (!name || !name[0]) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    if (strchr(name, '/') != NULL) return false;
+    return true;
+}
+
+static void ui_new_folder(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui->nav.current) return;
+    char *name = ui_input_dialog(ui, "New Folder", "Folder name:", "New folder");
+    if (!name) return;
+    if (!ui_valid_name(name)) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                        "Invalid folder name.");
+        g_free(name);
+        return;
+    }
+    AtxError err;
+    atx_error_clear(&err);
+    char *path = atx_path_join(ui->nav.current, name, &err);
+    if (path) {
+        if (atx_op_mkdir(path, false, &err) != 0) {
+            ui_show_error(ui, &err);
+        } else {
+            ui_reload(ui);
+            /* Ensure view knows the new listing before selecting. */
+            atx_file_view_select_path(ATX_FILE_VIEW(ui->view), path);
+        }
+        g_free(path);
+    } else {
+        ui_show_error(ui, &err);
+    }
+    g_free(name);
+    gtk_widget_grab_focus(ui->view);
+}
+
+static void ui_new_file(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui->nav.current) return;
+    char *name = ui_input_dialog(ui, "New File", "File name:", "New file.txt");
+    if (!name) return;
+    if (!ui_valid_name(name)) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                        "Invalid file name.");
+        g_free(name);
+        return;
+    }
+    AtxError err;
+    atx_error_clear(&err);
+    char *path = atx_path_join(ui->nav.current, name, &err);
+    if (path) {
+        if (atx_op_create_file(path, &err) != 0) {
+            ui_show_error(ui, &err);
+        } else {
+            ui_reload(ui);
+            atx_file_view_select_path(ATX_FILE_VIEW(ui->view), path);
+            ui_set_status(ui, NULL, "File created");
+        }
+        g_free(path);
+    } else {
+        ui_show_error(ui, &err);
+    }
+    g_free(name);
+    gtk_widget_grab_focus(ui->view);
+}
+
+static void ui_rename_selected(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    if (n == 1)
+        atx_file_view_begin_rename(ATX_FILE_VIEW(ui->view), paths[0]);
+    g_strfreev(paths);
+}
+
+static void ui_on_rename_committed(AtxFileView *view, const char *old_path,
+                                   const char *new_name, gpointer data) {
+    (void)view;
+    AtxUi *ui = data;
+    if (!ui_valid_name(new_name)) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                        "Invalid file name.");
+        return;
+    }
+    AtxError err;
+    atx_error_clear(&err);
+    char *parent = atx_path_dirname_dup(old_path, &err);
+    if (!parent) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    char *dst = atx_path_join(parent, new_name, &err);
+    g_free(parent);
+    if (!dst) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    if (atx_op_rename(old_path, dst, ATX_CONFLICT_FAIL, &err) != 0) {
+        ui_show_error(ui, &err);
+    } else {
+        AtxError derr;
+        atx_error_clear(&derr);
+        (void)atx_desc_rename(&ui->desc, &ui->dirs, old_path, dst, &derr);
+        ui_reload(ui);
+        atx_file_view_select_path(ATX_FILE_VIEW(ui->view), dst);
+    }
+    g_free(dst);
+}
+
+static void ui_delete_selected(AtxUi *ui, bool permanent) {
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    if (n == 0) {
+        g_strfreev(paths);
+        return;
+    }
+    if (ui->cfg.confirm_delete) {
+        char msg[256];
+        if (permanent)
+            snprintf(msg, sizeof msg,
+                     "Permanently delete %zu item%s? This cannot be undone.",
+                     n, n == 1 ? "" : "s");
+        else
+            snprintf(msg, sizeof msg, "Move %zu item%s to Trash?",
+                     n, n == 1 ? "" : "s");
+        GtkWidget *d = gtk_message_dialog_new(
+            GTK_WINDOW(ui->window),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            permanent ? GTK_MESSAGE_WARNING : GTK_MESSAGE_QUESTION,
+            GTK_BUTTONS_YES_NO, "%s", msg);
+        ui_tag_dialog(d);
+        gtk_window_set_title(GTK_WINDOW(d),
+                             permanent ? "Delete Permanently" : "Move to Trash");
+        gtk_dialog_set_default_response(GTK_DIALOG(d),
+                                        permanent ? GTK_RESPONSE_NO
+                                                  : GTK_RESPONSE_YES);
+        int resp = gtk_dialog_run(GTK_DIALOG(d));
+        gtk_widget_destroy(d);
+        if (resp != GTK_RESPONSE_YES) {
+            g_strfreev(paths);
+            return;
+        }
+    }
+    AtxDeleteOptions opts;
+    atx_delete_options_init(&opts);
+    opts.recursive = true;
+    opts.permanent = permanent;
+    char first_err[512] = "";
+    int failures = 0;
+    for (size_t i = 0; i < n; i++) {
+        AtxError err;
+        atx_error_clear(&err);
+        if (atx_op_delete(paths[i], &opts, NULL, &ui->dirs, &err) != 0) {
+            failures++;
+            if (!first_err[0])
+                snprintf(first_err, sizeof first_err, "%s",
+                         err.message[0] ? err.message
+                                        : atx_error_code_name(err.code));
+        } else {
+            AtxError derr;
+            atx_error_clear(&derr);
+            (void)atx_desc_remove(&ui->desc, &ui->dirs, paths[i], &derr);
+        }
+    }
+    g_strfreev(paths);
+    ui_reload(ui);
+    if (failures > 0) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+}
+
+static void ui_delete_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_delete_selected(data, false);
+}
+
+static int ui_choose_conflict(AtxUi *ui, bool move) {
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        "File conflict", GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
+        GTK_RESPONSE_CANCEL, NULL);
+    gtk_dialog_add_button(GTK_DIALOG(d), "_Skip", 1);
+    gtk_dialog_add_button(GTK_DIALOG(d), "Keep _both", 2);
+    gtk_dialog_add_button(GTK_DIALOG(d), "_Replace", 3);
+    if (!move) gtk_dialog_add_button(GTK_DIALOG(d), "_Merge", 4);
+    ui_tag_dialog(d);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), 2);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    GtkWidget *lbl = gtk_label_new(
+        "The destination already contains an item with this name.\n"
+        "Choose how to continue.");
+    gtk_label_set_line_wrap(GTK_LABEL(lbl), TRUE);
+    gtk_widget_set_margin_start(lbl, 14);
+    gtk_widget_set_margin_end(lbl, 14);
+    gtk_widget_set_margin_top(lbl, 14);
+    gtk_widget_set_margin_bottom(lbl, 10);
+    gtk_container_add(GTK_CONTAINER(area), lbl);
+    gtk_widget_show_all(d);
+    int resp = gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+    switch (resp) {
+        case 1: return ATX_CONFLICT_SKIP;
+        case 2: return ATX_CONFLICT_KEEP_BOTH;
+        case 3: return ATX_CONFLICT_REPLACE;
+        case 4: return ATX_CONFLICT_MERGE;
+        default: return -1;
+    }
+}
+
+static bool ui_target_exists(const char *dst, const char *src) {
+    const char *base = strrchr(src, '/');
+    base = base ? base + 1 : src;
+    char *target = atx_path_join(dst, base, NULL);
+    if (!target) return false;
+    struct stat st;
+    bool exists = lstat(target, &st) == 0;
+    g_free(target);
+    return exists;
+}
+
+static void ui_paste(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui->nav.current) return;
+    char **internal = NULL;
+    size_t internal_n = 0;
+    bool cut = false;
+    if (ui->clip_count > 0) {
+        internal = g_new0(char *, ui->clip_count + 1);
+        for (size_t i = 0; i < ui->clip_count; i++)
+            internal[i] = g_strdup(ui->clip_paths[i]);
+        internal_n = ui->clip_count;
+        cut = ui->clip_cut;
+    } else {
+        gchar *text = gtk_clipboard_wait_for_text(
+            gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+        if (text && text[0]) {
+            char **parts = g_strsplit(text, "\n", -1);
+            for (size_t i = 0; parts[i]; i++) {
+                g_strstrip(parts[i]);
+                if (parts[i][0] && parts[i][0] == '/') {
+                    internal = g_renew(char *, internal, internal_n + 2);
+                    internal[internal_n++] = g_strdup(parts[i]);
+                    internal[internal_n] = NULL;
+                }
+            }
+            g_strfreev(parts);
+        }
+        g_free(text);
+    }
+    if (internal_n == 0) {
+        g_free(internal);
+        return;
+    }
+    bool conflict = false;
+    for (size_t i = 0; i < internal_n; i++) {
+        if (!g_file_test(internal[i], G_FILE_TEST_EXISTS)) continue;
+        if (ui_target_exists(ui->nav.current, internal[i])) {
+            conflict = true;
+            break;
+        }
+    }
+    AtxConflictPolicy policy = ATX_CONFLICT_FAIL;
+    if (conflict) {
+        int choice = ui_choose_conflict(ui, cut);
+        if (choice < 0) {
+            g_strfreev(internal);
+            return;
+        }
+        policy = (AtxConflictPolicy)choice;
+        if (cut && policy == ATX_CONFLICT_MERGE) policy = ATX_CONFLICT_KEEP_BOTH;
+    }
+    char first_err[512] = "";
+    int failures = 0;
+    bool any_ok = false;
+    for (size_t i = 0; i < internal_n; i++) {
+        if (!g_file_test(internal[i], G_FILE_TEST_EXISTS)) continue;
+        AtxError err;
+        atx_error_clear(&err);
+        int r;
+        if (cut) {
+            AtxMoveOptions mo;
+            atx_move_options_init(&mo);
+            mo.conflict = policy;
+            mo.durable = ui->cfg.durable_copies;
+            mo.follow_symlinks = ui->cfg.follow_symlinks;
+            r = atx_op_move(internal[i], ui->nav.current, &mo, NULL, &err);
+        } else {
+            AtxCopyOptions co;
+            atx_copy_options_init(&co);
+            co.recursive = true;
+            co.conflict = policy;
+            co.durable = ui->cfg.durable_copies;
+            co.follow_symlinks = ui->cfg.follow_symlinks;
+            r = atx_op_copy(internal[i], ui->nav.current, &co, NULL, &err);
+        }
+        if (r != 0) {
+            failures++;
+            if (!first_err[0])
+                snprintf(first_err, sizeof first_err, "%s",
+                         err.message[0] ? err.message
+                                        : atx_error_code_name(err.code));
+        } else {
+            any_ok = true;
+            if (cut) {
+                AtxError derr;
+                atx_error_clear(&derr);
+                const char *bn = strrchr(internal[i], '/');
+                bn = bn ? bn + 1 : internal[i];
+                char *dest = atx_path_join(ui->nav.current, bn, &derr);
+                if (dest) {
+                    atx_error_clear(&derr);
+                    (void)atx_desc_rename(&ui->desc, &ui->dirs, internal[i],
+                                          dest, &derr);
+                    g_free(dest);
+                }
+            }
+        }
+    }
+    if (any_ok && cut) ui_clear_clipboard(ui);
+    g_strfreev(internal);
+    ui_reload(ui);
+    if (failures > 0) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+}
+
+/* ---------------- context menu ---------------- */
+
+static void ui_ctx_open(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    if (n == 1) ui_activate_path(ui, paths[0]);
+    g_strfreev(paths);
+}
+
+static void ui_ctx_cut(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_set_clipboard(data, true);
+}
+
+static void ui_ctx_copy(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_set_clipboard(data, false);
+}
+
+static void ui_ctx_paste(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_paste(NULL, data);
+}
+
+static void ui_ctx_rename(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_rename_selected(NULL, data);
+}
+
+static void ui_ctx_delete(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_delete_selected(data, false);
+}
+
+static void ui_ctx_delete_perm(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_delete_selected(data, true);
+}
+
+static void ui_ctx_new_folder(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_new_folder(NULL, data);
+}
+
+static void ui_desc_counter_changed(GtkEditable *editable, gpointer data) {
+    (void)data;
+    GtkWidget *counter =
+        g_object_get_data(G_OBJECT(editable), "atx-desc-counter");
+    if (!counter) return;
+    const char *text = gtk_entry_get_text(GTK_ENTRY(editable));
+    char buf[64];
+    snprintf(buf, sizeof buf, "%zu / %d",
+             atx_desc_char_count(text ? text : ""), ATX_DESC_MAX_CHARS);
+    gtk_label_set_text(GTK_LABEL(counter), buf);
+}
+
+/* Returns the new text (possibly "") on OK, NULL on cancel. */
+static char *ui_desc_dialog(AtxUi *ui, const char *initial) {
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        "Description", GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
+        GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_OK, NULL);
+    ui_tag_dialog(d);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    GtkWidget *lbl =
+        gtk_label_new("Description (optional, shown in Grid and Details):");
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    GtkWidget *entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry), 42);
+    gtk_entry_set_max_length(GTK_ENTRY(entry), ATX_DESC_MAX_CHARS);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry),
+                                   "Add a short description");
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    if (initial) gtk_entry_set_text(GTK_ENTRY(entry), initial);
+    GtkWidget *counter = gtk_label_new("");
+    gtk_widget_set_halign(counter, GTK_ALIGN_END);
+    gtk_style_context_add_class(gtk_widget_get_style_context(counter),
+                                "dim-label");
+    g_object_set_data(G_OBJECT(entry), "atx-desc-counter", counter);
+    g_signal_connect(entry, "changed", G_CALLBACK(ui_desc_counter_changed),
+                     NULL);
+    ui_desc_counter_changed(GTK_EDITABLE(entry), NULL);
+    gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), counter, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(area), box);
+    gtk_widget_show_all(d);
+    gtk_widget_grab_focus(entry);
+    char *result = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK)
+        result = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+    gtk_widget_destroy(d);
+    return result;
+}
+
+static void ui_ctx_edit_desc(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    const char *current = atx_desc_get(&ui->desc, ui->ctx_target);
+    char *text = ui_desc_dialog(ui, current ? current : "");
+    if (!text) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_desc_set(&ui->desc, &ui->dirs, ui->ctx_target, text, &err) != 0) {
+        ui_show_error(ui, &err);
+    } else {
+        atx_file_view_refresh(ATX_FILE_VIEW(ui->view));
+        bool has = atx_desc_get(&ui->desc, ui->ctx_target) != NULL;
+        ui_set_status(ui, NULL,
+                      has ? "Description saved" : "Description removed");
+    }
+    g_free(text);
+}
+
+static void ui_ctx_remove_desc(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_desc_remove(&ui->desc, &ui->dirs, ui->ctx_target, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    atx_file_view_refresh(ATX_FILE_VIEW(ui->view));
+    ui_set_status(ui, NULL, "Description removed");
+}
+
+static bool ui_home_child(AtxUi *ui, const char *path) {
+    if (!ui->dirs.home || !path) return false;
+    AtxError err;
+    atx_error_clear(&err);
+    char *dir = atx_path_dirname_dup(path, &err);
+    bool ok = dir && strcmp(dir, ui->dirs.home) == 0;
+    free(dir);
+    return ok;
+}
+
+static void ui_pin_toggle_path(AtxUi *ui, const char *path) {
+    if (!path) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_pin_contains(&ui->pins, path)) {
+        if (atx_pin_remove(&ui->pins, &ui->dirs, path, &err) != 0) {
+            ui_show_error(ui, &err);
+            return;
+        }
+        ui_set_status(ui, NULL, "Unpinned from Quick access");
+    } else {
+        if (atx_pin_add(&ui->pins, &ui->dirs, path, &err) != 0) {
+            ui_show_error(ui, &err);
+            return;
+        }
+        ui_set_status(ui, NULL, "Pinned to Quick access");
+    }
+    atx_file_view_refresh_pins(ATX_FILE_VIEW(ui->view));
+}
+
+static void ui_on_pin_clicked(AtxFileView *view, const char *path,
+                              gpointer data) {
+    (void)view;
+    ui_pin_toggle_path(data, path);
+}
+
+static void ui_ctx_pin_toggle(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(item), "atx-pin-path");
+    ui_pin_toggle_path(ui, path ? path : ui->ctx_target);
+}
+
+static void ui_favorite_toggle_path(AtxUi *ui, const char *path) {
+    if (!path) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_fav_contains(&ui->fav, path)) {
+        if (atx_fav_remove(&ui->fav, &ui->dirs, path, &err) != 0) {
+            ui_show_error(ui, &err);
+            return;
+        }
+        ui_set_status(ui, NULL, "Removed from Favorites");
+    } else {
+        if (atx_fav_add(&ui->fav, &ui->dirs, path, &err) != 0) {
+            ui_show_error(ui, &err);
+            return;
+        }
+        ui_set_status(ui, NULL, "Added to Favorites");
+    }
+    atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+}
+
+static void ui_ctx_fav_toggle(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(item), "atx-fav-path");
+    ui_favorite_toggle_path(ui, path ? path : ui->ctx_target);
+}
+
+static void ui_extra_ctx_open(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (ui->ctx_target) ui_activate_path(ui, ui->ctx_target);
+}
+
+static void ui_extra_ctx_copy_path(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (cb) gtk_clipboard_set_text(cb, ui->ctx_target, -1);
+}
+
+static void ui_extra_ctx_remove_fav(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_fav_remove(&ui->fav, &ui->dirs, ui->ctx_target, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+    ui_set_status(ui, NULL, "Removed from Favorites");
+}
+
+static void ui_extra_ctx_remove_recent(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_recent_remove(&ui->recent, &ui->dirs, ui->ctx_target, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+    ui_set_status(ui, NULL, "Removed from Recent");
+}
+
+static void ui_extra_ctx_clear_recent(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    AtxError err;
+    atx_error_clear(&err);
+    atx_recent_clear(&ui->recent);
+    if (atx_recent_save(&ui->recent, &ui->dirs, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+    ui_set_status(ui, NULL, "Recent cleared");
+}
+
+static void ui_on_extra_context_menu(AtxFileView *view, const char *path,
+                                     int section, double x, double y,
+                                     gpointer data) {
+    (void)view;
+    AtxUi *ui = data;
+    if (!path) return;
+    g_free(ui->ctx_target);
+    ui->ctx_target = g_strdup(path);
+    GtkWidget *menu = gtk_menu_new();
+    GtkWidget *open = gtk_menu_item_new_with_label("Open");
+    g_signal_connect(open, "activate", G_CALLBACK(ui_extra_ctx_open), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), open);
+    GtkWidget *copy_path = gtk_menu_item_new_with_label("Copy Path");
+    g_signal_connect(copy_path, "activate",
+                     G_CALLBACK(ui_extra_ctx_copy_path), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy_path);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                          gtk_separator_menu_item_new());
+    const char *cur_desc = atx_desc_get(&ui->desc, path);
+    GtkWidget *desc = gtk_menu_item_new_with_label(
+        cur_desc ? "Edit Description\xe2\x80\xa6" : "Add Description\xe2\x80\xa6");
+    g_signal_connect(desc, "activate", G_CALLBACK(ui_ctx_edit_desc), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), desc);
+    GtkWidget *rmdesc = gtk_menu_item_new_with_label("Remove Description");
+    gtk_widget_set_sensitive(rmdesc, cur_desc != NULL);
+    g_signal_connect(rmdesc, "activate", G_CALLBACK(ui_ctx_remove_desc), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), rmdesc);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                          gtk_separator_menu_item_new());
+    if (section == 0) {
+        GtkWidget *rm = gtk_menu_item_new_with_label("Remove from Favorites");
+        g_signal_connect(rm, "activate",
+                         G_CALLBACK(ui_extra_ctx_remove_fav), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), rm);
+    } else {
+        GtkWidget *rm = gtk_menu_item_new_with_label("Remove from Recent");
+        g_signal_connect(rm, "activate",
+                         G_CALLBACK(ui_extra_ctx_remove_recent), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), rm);
+        GtkWidget *clr = gtk_menu_item_new_with_label("Clear Recent");
+        g_signal_connect(clr, "activate",
+                         G_CALLBACK(ui_extra_ctx_clear_recent), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), clr);
+    }
+    gtk_widget_show_all(menu);
+    gtk_menu_attach_to_widget(GTK_MENU(menu), ui->window, NULL);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), NULL);
+    (void)x;
+    (void)y;
+}
+
+static void ui_record_recent(AtxUi *ui, const char *path) {
+    if (!ui || !path) return;
+    AtxError rerr;
+    atx_error_clear(&rerr);
+    if (atx_recent_add(&ui->recent, &ui->dirs, path, &rerr) == 0)
+        atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+}
+
+static void ui_ctx_new_file(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_new_file(NULL, data);
+}
+
+static void ui_ctx_select_all(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    atx_file_view_select_all(ATX_FILE_VIEW(ui->view));
+}
+
+static void ui_ctx_view_mode(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    if (ui_home_quick(ui)) return;
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "atx-mode"));
+    if (mode < 0 || mode > 2) return;
+    if (ui->view_btns[mode]) {
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->view_btns[mode]),
+                                       TRUE);
+    } else {
+        ui->cfg.view = (AtxViewMode)mode;
+        atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view), ui->cfg.view);
+    }
+}
+
+static void ui_ctx_sort_key(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "atx-key"));
+    ui_on_sort_changed(NULL, key, ui);
+}
+
+static void ui_ctx_hidden_toggled(GtkCheckMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    bool active = gtk_check_menu_item_get_active(item);
+    if (active == ui->cfg.show_hidden) return;
+    ui->syncing_hidden = true;
+    ui->cfg.show_hidden = active;
+    if (ui->hidden_item)
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->hidden_item),
+                                       active);
+    if (ui->hidden_btn)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->hidden_btn), active);
+    if (ui->settings_hidden_check)
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(ui->settings_hidden_check), active);
+    ui->syncing_hidden = false;
+    ui_reload(ui);
+}
+
+static void ui_ctx_copy_path(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    const char *path = ui->ctx_target ? ui->ctx_target : ui->nav.current;
+    if (!path) return;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (cb) gtk_clipboard_set_text(cb, path, -1);
+    ui_set_status(ui, NULL, "Path copied to clipboard");
+}
+
+static void ui_ctx_refresh(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_reload(data);
+}
+
+static void ui_ctx_open_terminal(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    const char *dir = ui->nav.current;
+    if (!dir || !dir[0]) return;
+    static const char *const terms[] = {
+        "x-terminal-emulator", "gnome-terminal", "konsole",
+        "xfce4-terminal", "alacritty", "kitty", "foot", "xterm"
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(terms); i++) {
+        char *exe = g_find_program_in_path(terms[i]);
+        if (!exe) continue;
+        gchar *argv[2] = {exe, NULL};
+        GError *gerr = NULL;
+        gboolean ok = g_spawn_async(dir, argv, NULL, G_SPAWN_DEFAULT, NULL,
+                                    NULL, NULL, &gerr);
+        g_free(exe);
+        if (!ok) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "Cannot open terminal: %s",
+                     gerr ? gerr->message : "unknown error");
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+            if (gerr) g_error_free(gerr);
+        }
+        return;
+    }
+    ui_set_status(ui, NULL, "No terminal emulator found");
+}
+
+static void ui_ctx_properties(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    const char *path = ui->ctx_target ? ui->ctx_target : ui->nav.current;
+    if (!path) return;
+    struct stat st, lst;
+    AtxError err;
+    atx_error_clear(&err);
+    if (stat(path, &st) != 0) {
+        atx_error_set_errno(&err, ATX_ERR_IO, errno, path);
+        ui_show_error(ui, &err);
+        return;
+    }
+    bool is_link = lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode);
+    char *base = atx_path_basename_dup(path, &err);
+    if (!base) base = g_strdup(path);
+    char *loc = atx_path_dirname_dup(path, &err);
+    if (!loc) loc = g_strdup("");
+    char type[64];
+    if (is_link) snprintf(type, sizeof type, "Symbolic link");
+    else if (S_ISDIR(st.st_mode)) snprintf(type, sizeof type, "Folder");
+    else if (S_ISREG(st.st_mode)) snprintf(type, sizeof type, "File");
+    else snprintf(type, sizeof type, "Special file");
+    char size[64] = "—";
+    if (!S_ISDIR(st.st_mode)) ui_format_size((uint64_t)st.st_size, size, sizeof size);
+    char perms[16];
+    mode_t mode = is_link ? lst.st_mode : st.st_mode;
+    static const char rwx[] = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++)
+        perms[i] = (mode & (1 << (8 - i))) ? rwx[i] : '-';
+    perms[9] = 0;
+    char modified[64] = "";
+    struct tm tm;
+    if (localtime_r(&st.st_mtime, &tm))
+        strftime(modified, sizeof modified, "%Y-%m-%d %H:%M:%S", &tm);
+
+    char title[512];
+    snprintf(title, sizeof title, "Properties — %s", base);
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        title, GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Close",
+        GTK_RESPONSE_CLOSE, NULL);
+    ui_tag_dialog(d);
+    gtk_window_set_default_size(GTK_WINDOW(d), 460, -1);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 16);
+    const char *keys[] = {"Name", "Location", "Type", "Size",
+                          "Modified", "Permissions", "Full path"};
+    const char *vals[] = {base, loc, type, size, modified, perms, path};
+    for (int i = 0; i < 7; i++) {
+        GtkWidget *k = gtk_label_new(keys[i]);
+        gtk_widget_set_halign(k, GTK_ALIGN_START);
+        GtkWidget *v = gtk_label_new(vals[i]);
+        gtk_widget_set_halign(v, GTK_ALIGN_START);
+        gtk_label_set_selectable(GTK_LABEL(v), TRUE);
+        gtk_label_set_line_wrap(GTK_LABEL(v), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(v), 46);
+        if (i == 0) {
+            char *markup = g_markup_printf_escaped("<b>%s</b>", vals[i]);
+            gtk_label_set_markup(GTK_LABEL(v), markup);
+            g_free(markup);
+        }
+        gtk_grid_attach(GTK_GRID(grid), k, 0, i, 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), v, 1, i, 1, 1);
+    }
+    gtk_container_add(GTK_CONTAINER(area), grid);
+    gtk_widget_show_all(d);
+    gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+    g_free(base);
+    g_free(loc);
+}
+
+static void ui_ctx_open_with(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    char *path = g_strdup(ui->ctx_target);
+    char *ctype = g_content_type_guess(path, NULL, 0, NULL);
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        "Open With", GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
+        GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_OK, NULL);
+    ui_tag_dialog(d);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    gtk_window_set_default_size(GTK_WINDOW(d), 440, 400);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    GtkWidget *chooser = gtk_app_chooser_widget_new(ctype);
+    gtk_app_chooser_widget_set_show_default(
+        GTK_APP_CHOOSER_WIDGET(chooser), TRUE);
+    gtk_widget_set_vexpand(chooser, TRUE);
+    gtk_container_add(GTK_CONTAINER(area), chooser);
+    gtk_widget_show_all(d);
+    GAppInfo *app = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK)
+        app = gtk_app_chooser_get_app_info(GTK_APP_CHOOSER(chooser));
+    gtk_widget_destroy(d);
+    g_free(ctype);
+    if (!app) {
+        g_free(path);
+        return;
+    }
+    GFile *file = g_file_new_for_path(path);
+    GList *files = g_list_append(NULL, file);
+    GError *gerr = NULL;
+    if (!g_app_info_launch(app, files, NULL, &gerr)) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "Cannot open %s: %s", path,
+                 gerr ? gerr->message : "unknown error");
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+        if (gerr) g_error_free(gerr);
+    } else {
+        ui_record_recent(ui, path);
+    }
+    g_list_free(files);
+    g_object_unref(file);
+    g_object_unref(app);
+    g_free(path);
+}
+
+/* ---- archive extraction ---- */
+
+static char *archive_stem_dup(const char *base) {
+    static const char *const exts[] = {
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz",
+        ".zip", ".tar"
+    };
+    size_t blen = strlen(base);
+    for (size_t i = 0; i < G_N_ELEMENTS(exts); i++) {
+        size_t elen = strlen(exts[i]);
+        if (blen > elen && g_ascii_strcasecmp(base + blen - elen, exts[i]) == 0)
+            return g_strndup(base, blen - elen);
+    }
+    return g_strdup_printf("%s extracted", base);
+}
+
+static void ui_extract_do(AtxUi *ui, const char *archive, const char *dest) {
+    if (!archive || !dest) return;
+    AtxError err;
+    atx_error_clear(&err);
+    int r = atx_op_extract(archive, dest, false, &err);
+    if (r != 0 && err.code == ATX_ERR_EXISTS) {
+        GtkWidget *d = gtk_message_dialog_new(
+            GTK_WINDOW(ui->window),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
+            "Some files already exist in the destination. Replace them?");
+        ui_tag_dialog(d);
+        gtk_window_set_title(GTK_WINDOW(d), "Extract Archive");
+        gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_NO);
+        int resp = gtk_dialog_run(GTK_DIALOG(d));
+        gtk_widget_destroy(d);
+        if (resp != GTK_RESPONSE_YES) return;
+        atx_error_clear(&err);
+        r = atx_op_extract(archive, dest, true, &err);
+    }
+    if (r != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    if (ui->nav.current) {
+        size_t clen = strlen(ui->nav.current);
+        if (strcmp(dest, ui->nav.current) == 0 ||
+            (strncmp(dest, ui->nav.current, clen) == 0 &&
+             dest[clen] == '/')) {
+            ui_reload(ui);
+        }
+    }
+    ui_set_status(ui, NULL, "Extraction complete");
+}
+
+static void ui_ctx_extract_here(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    AtxError err;
+    atx_error_clear(&err);
+    char *dir = atx_path_dirname_dup(ui->ctx_target, &err);
+    if (!dir) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    ui_extract_do(ui, ui->ctx_target, dir);
+    g_free(dir);
+}
+
+static void ui_ctx_extract_subfolder(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    AtxError err;
+    atx_error_clear(&err);
+    char *dir = atx_path_dirname_dup(ui->ctx_target, &err);
+    char *base = atx_path_basename_dup(ui->ctx_target, &err);
+    if (!dir || !base) {
+        g_free(dir);
+        g_free(base);
+        ui_show_error(ui, &err);
+        return;
+    }
+    char *stem = archive_stem_dup(base);
+    char *dest = atx_path_join(dir, stem, &err);
+    if (dest) ui_extract_do(ui, ui->ctx_target, dest);
+    else ui_show_error(ui, &err);
+    g_free(dest);
+    g_free(stem);
+    g_free(base);
+    g_free(dir);
+}
+
+static void ui_ctx_extract_choose(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (!ui->ctx_target) return;
+    GtkWidget *d = gtk_file_chooser_dialog_new(
+        "Extract to Folder", GTK_WINDOW(ui->window),
+        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Select", GTK_RESPONSE_ACCEPT, NULL);
+    ui_tag_dialog(d);
+    if (ui->nav.current)
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(d),
+                                            ui->nav.current);
+    char *dest = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
+        gchar *sel = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
+        if (sel) dest = g_strdup(sel);
+        g_free(sel);
+    }
+    gtk_widget_destroy(d);
+    if (dest) ui_extract_do(ui, ui->ctx_target, dest);
+    g_free(dest);
+}
+
+static void ui_toolbar_extract(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    char *one = ui_single_selected_path(ui);
+    if (!one) return;
+    g_free(ui->ctx_target);
+    ui->ctx_target = one;
+    int which = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "atx-extract"));
+    if (which == 0) ui_ctx_extract_here(NULL, ui);
+    else if (which == 1) ui_ctx_extract_subfolder(NULL, ui);
+    else ui_ctx_extract_choose(NULL, ui);
+}
+
+static GtkWidget *ui_add_submenu(GtkWidget *menu, const char *label) {
+    GtkWidget *item = gtk_menu_item_new_with_label(label);
+    GtkWidget *sub = gtk_menu_new();
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), sub);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    return sub;
+}
+
+static void ui_show_empty_context_menu(AtxUi *ui) {
+    GtkWidget *menu = gtk_menu_new();
+    bool forced = ui_home_quick(ui);
+
+    GtkWidget *view_item = gtk_menu_item_new_with_label("View");
+    GtkWidget *vsub = gtk_menu_new();
+    static const char *const vlabels[3] = {"Details", "List", "Grid"};
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *it = gtk_menu_item_new_with_label(vlabels[i]);
+        g_object_set_data(G_OBJECT(it), "atx-mode", GINT_TO_POINTER(i));
+        g_signal_connect(it, "activate", G_CALLBACK(ui_ctx_view_mode), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(vsub), it);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(view_item), vsub);
+    gtk_widget_set_sensitive(view_item, !forced);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), view_item);
+
+    GtkWidget *sort_item = gtk_menu_item_new_with_label("Sort by");
+    GtkWidget *ssub = gtk_menu_new();
+    static const struct {
+        const char *label;
+        int key;
+    } sort_items[4] = {
+        {"Name", ATX_SORT_NAME},
+        {"Date modified", ATX_SORT_MODIFIED},
+        {"Type", ATX_SORT_TYPE},
+        {"Size", ATX_SORT_SIZE},
+    };
+    for (int i = 0; i < 4; i++) {
+        GtkWidget *it = gtk_menu_item_new_with_label(sort_items[i].label);
+        g_object_set_data(G_OBJECT(it), "atx-key",
+                          GINT_TO_POINTER(sort_items[i].key));
+        g_signal_connect(it, "activate", G_CALLBACK(ui_ctx_sort_key), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(ssub), it);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(sort_item), ssub);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), sort_item);
+
+    GtkWidget *new_sub = ui_add_submenu(menu, "New");
+    ui_menu_add(new_sub, "Folder", G_CALLBACK(ui_ctx_new_folder), ui);
+    ui_menu_add(new_sub, "File", G_CALLBACK(ui_ctx_new_file), ui);
+    ui_menu_sep(menu);
+
+    GtkWidget *paste = gtk_menu_item_new_with_label("Paste");
+    g_signal_connect(paste, "activate", G_CALLBACK(ui_ctx_paste), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), paste);
+
+    GtkWidget *selall = gtk_menu_item_new_with_label("Select All");
+    g_signal_connect(selall, "activate", G_CALLBACK(ui_ctx_select_all), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), selall);
+    ui_menu_sep(menu);
+
+    GtkWidget *copy_path = gtk_menu_item_new_with_label("Copy Folder Path");
+    g_signal_connect(copy_path, "activate", G_CALLBACK(ui_ctx_copy_path), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy_path);
+
+    GtkWidget *term = gtk_menu_item_new_with_label("Open in Terminal");
+    g_signal_connect(term, "activate", G_CALLBACK(ui_ctx_open_terminal), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), term);
+
+    GtkWidget *hidden = gtk_check_menu_item_new_with_label("Show Hidden Files");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(hidden),
+                                   ui->cfg.show_hidden);
+    g_signal_connect(hidden, "toggled", G_CALLBACK(ui_ctx_hidden_toggled), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), hidden);
+
+    GtkWidget *refresh = gtk_menu_item_new_with_label("Refresh");
+    g_signal_connect(refresh, "activate", G_CALLBACK(ui_ctx_refresh), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), refresh);
+    ui_menu_sep(menu);
+
+    GtkWidget *props = gtk_menu_item_new_with_label("Properties");
+    g_signal_connect(props, "activate", G_CALLBACK(ui_ctx_properties), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), props);
+
+    gtk_widget_show_all(menu);
+    gtk_menu_attach_to_widget(GTK_MENU(menu), ui->window, NULL);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), NULL);
+}
+
+static void ui_show_context_menu(AtxUi *ui, double x, double y,
+                                 const char *target_path) {
+    size_t n = 0;
+    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
+    g_strfreev(paths);
+    g_free(ui->ctx_target);
+    ui->ctx_target = target_path ? g_strdup(target_path) : NULL;
+    (void)x;
+    (void)y;
+    if (!target_path) {
+        ui_show_empty_context_menu(ui);
+        return;
+    }
+    bool has_target = n > 0;
+    GtkWidget *menu = gtk_menu_new();
+    if (has_target) {
+        GtkWidget *open = gtk_menu_item_new_with_label("Open");
+        g_signal_connect(open, "activate", G_CALLBACK(ui_ctx_open), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), open);
+        struct stat pst;
+        bool is_dir = stat(ui->ctx_target, &pst) == 0 &&
+                      S_ISDIR(pst.st_mode);
+        if (!is_dir) {
+            GtkWidget *open_with = gtk_menu_item_new_with_label(
+                "Open With\xe2\x80\xa6");
+            g_signal_connect(open_with, "activate",
+                             G_CALLBACK(ui_ctx_open_with), ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), open_with);
+        }
+        if (!is_dir && atx_archive_is_supported(ui->ctx_target)) {
+            GtkWidget *extract = gtk_menu_item_new_with_label("Extract");
+            GtkWidget *esub = gtk_menu_new();
+            GtkWidget *here = gtk_menu_item_new_with_label("Extract Here");
+            g_signal_connect(here, "activate",
+                             G_CALLBACK(ui_ctx_extract_here), ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(esub), here);
+            AtxError serr;
+            atx_error_clear(&serr);
+            char *base = atx_path_basename_dup(ui->ctx_target, &serr);
+            char *stem = base ? archive_stem_dup(base) : NULL;
+            if (stem) {
+                char *label = g_strdup_printf("Extract to \"%s/\"", stem);
+                GtkWidget *to_folder = gtk_menu_item_new_with_label(label);
+                g_free(label);
+                g_signal_connect(to_folder, "activate",
+                                 G_CALLBACK(ui_ctx_extract_subfolder), ui);
+                gtk_menu_shell_append(GTK_MENU_SHELL(esub), to_folder);
+            }
+            g_free(stem);
+            g_free(base);
+            GtkWidget *choose = gtk_menu_item_new_with_label(
+                "Extract to\xe2\x80\xa6");
+            g_signal_connect(choose, "activate",
+                             G_CALLBACK(ui_ctx_extract_choose), ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(esub), choose);
+            gtk_menu_item_set_submenu(GTK_MENU_ITEM(extract), esub);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), extract);
+        }
+        GtkWidget *sep = gtk_separator_menu_item_new();
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), sep);
+        GtkWidget *cut = gtk_menu_item_new_with_label("Cut");
+        g_signal_connect(cut, "activate", G_CALLBACK(ui_ctx_cut), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), cut);
+        GtkWidget *copy = gtk_menu_item_new_with_label("Copy");
+        g_signal_connect(copy, "activate", G_CALLBACK(ui_ctx_copy), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy);
+        GtkWidget *ren = gtk_menu_item_new_with_label("Rename");
+        g_signal_connect(ren, "activate", G_CALLBACK(ui_ctx_rename), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), ren);
+        GtkWidget *cpy_path = gtk_menu_item_new_with_label("Copy Path");
+        g_signal_connect(cpy_path, "activate", G_CALLBACK(ui_ctx_copy_path), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), cpy_path);
+        if (ui_home_child(ui, ui->ctx_target) && is_dir) {
+            bool pinned = atx_pin_contains(&ui->pins, ui->ctx_target);
+            GtkWidget *pin = gtk_menu_item_new_with_label(
+                pinned ? "Unpin from Quick access" : "Pin to Quick access");
+            g_object_set_data_full(G_OBJECT(pin), "atx-pin-path",
+                                   g_strdup(ui->ctx_target), g_free);
+            g_signal_connect(pin, "activate", G_CALLBACK(ui_ctx_pin_toggle),
+                             ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), pin);
+        }
+        {
+            bool fav = atx_fav_contains(&ui->fav, ui->ctx_target);
+            GtkWidget *favitem = gtk_menu_item_new_with_label(
+                fav ? "Remove from Favorites" : "Add to Favorites");
+            g_object_set_data_full(G_OBJECT(favitem), "atx-fav-path",
+                                   g_strdup(ui->ctx_target), g_free);
+            g_signal_connect(favitem, "activate",
+                             G_CALLBACK(ui_ctx_fav_toggle), ui);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), favitem);
+        }
+        const char *cur_desc = atx_desc_get(&ui->desc, ui->ctx_target);
+        GtkWidget *desc = gtk_menu_item_new_with_label(
+            cur_desc ? "Edit Description\xe2\x80\xa6"
+                     : "Add Description\xe2\x80\xa6");
+        g_signal_connect(desc, "activate", G_CALLBACK(ui_ctx_edit_desc), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), desc);
+        GtkWidget *rmdesc = gtk_menu_item_new_with_label("Remove Description");
+        gtk_widget_set_sensitive(rmdesc, cur_desc != NULL);
+        g_signal_connect(rmdesc, "activate", G_CALLBACK(ui_ctx_remove_desc),
+                         ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), rmdesc);
+        GtkWidget *props = gtk_menu_item_new_with_label("Properties");
+        g_signal_connect(props, "activate", G_CALLBACK(ui_ctx_properties), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), props);
+        GtkWidget *del = gtk_menu_item_new_with_label("Delete (Trash)");
+        g_signal_connect(del, "activate", G_CALLBACK(ui_ctx_delete), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), del);
+        GtkWidget *delp = gtk_menu_item_new_with_label("Delete Permanently");
+        g_signal_connect(delp, "activate", G_CALLBACK(ui_ctx_delete_perm), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), delp);
+    }
+    GtkWidget *sep2 = gtk_separator_menu_item_new();
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), sep2);
+    GtkWidget *paste = gtk_menu_item_new_with_label("Paste");
+    g_signal_connect(paste, "activate", G_CALLBACK(ui_ctx_paste), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), paste);
+    GtkWidget *new_sub = ui_add_submenu(menu, "New");
+    ui_menu_add(new_sub, "Folder", G_CALLBACK(ui_ctx_new_folder), ui);
+    ui_menu_add(new_sub, "File", G_CALLBACK(ui_ctx_new_file), ui);
+    gtk_widget_show_all(menu);
+    gtk_menu_attach_to_widget(GTK_MENU(menu), ui->window, NULL);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), NULL);
+}
+
+static void ui_on_context_menu(AtxFileView *view, const char *path, double x,
+                               double y, gpointer data) {
+    (void)view;
+    AtxUi *ui = data;
+    ui_show_context_menu(ui, x, y, path);
+}
+
+/* ---------------- keyboard ---------------- */
+
+static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
+                             gpointer data) {
+    (void)widget;
+    AtxUi *ui = data;
+    if (atx_file_view_is_renaming(ATX_FILE_VIEW(ui->view))) return FALSE;
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (ctrl && (ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_L)) {
+        gtk_entry_set_text(GTK_ENTRY(ui->loc_entry),
+                           ui->nav.current ? ui->nav.current : "");
+        gtk_widget_set_visible(ui->crumb_scroll, FALSE);
+        gtk_widget_set_visible(ui->loc_entry, TRUE);
+        gtk_widget_grab_focus(ui->loc_entry);
+        gtk_editable_select_region(GTK_EDITABLE(ui->loc_entry), 0, -1);
+        return TRUE;
+    }
+    if (ctrl && (ev->keyval == GDK_KEY_r || ev->keyval == GDK_KEY_R)) {
+        ui_reload(ui);
+        return TRUE;
+    }
+    if (ctrl && shift && (ev->keyval == GDK_KEY_n || ev->keyval == GDK_KEY_N)) {
+        ui_new_folder(NULL, ui);
+        return TRUE;
+    }
+    if (ctrl && (ev->state & GDK_MOD1_MASK) &&
+        (ev->keyval == GDK_KEY_n || ev->keyval == GDK_KEY_N)) {
+        ui_new_file(NULL, ui);
+        return TRUE;
+    }
+    if (ctrl && !(ev->state & GDK_MOD1_MASK) &&
+        (ev->keyval == GDK_KEY_a || ev->keyval == GDK_KEY_A)) {
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(ui->window));
+        if (focus == ui->search_entry || focus == ui->loc_entry) return FALSE;
+        atx_file_view_select_all(ATX_FILE_VIEW(ui->view));
+        return TRUE;
+    }
+    if (ctrl && (ev->keyval == GDK_KEY_f || ev->keyval == GDK_KEY_F)) {
+        gtk_widget_grab_focus(ui->search_entry);
+        return TRUE;
+    }
+    if (ctrl && (ev->keyval == GDK_KEY_c || ev->keyval == GDK_KEY_C ||
+                 ev->keyval == GDK_KEY_Insert)) {
+        ui_set_clipboard(ui, false);
+        return TRUE;
+    }
+    if (ctrl && (ev->keyval == GDK_KEY_x || ev->keyval == GDK_KEY_X)) {
+        ui_set_clipboard(ui, true);
+        return TRUE;
+    }
+    if (ctrl && (ev->keyval == GDK_KEY_v || ev->keyval == GDK_KEY_V ||
+                 (shift && ev->keyval == GDK_KEY_Insert))) {
+        ui_paste(NULL, ui);
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_Delete) {
+        if (shift) ui_delete_selected(ui, true);
+        else ui_delete_selected(ui, false);
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_F2) {
+        ui_rename_selected(NULL, ui);
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_F5) {
+        ui_reload(ui);
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_BackSpace || ev->keyval == GDK_KEY_Alt_L ||
+        ev->keyval == GDK_KEY_Alt_R)
+        return FALSE;
+    if (ev->state & GDK_MOD1_MASK) {
+        if (ev->keyval == GDK_KEY_Left) {
+            ui_nav_back(NULL, ui);
+            return TRUE;
+        }
+        if (ev->keyval == GDK_KEY_Right) {
+            ui_nav_forward(NULL, ui);
+            return TRUE;
+        }
+        if (ev->keyval == GDK_KEY_Up) {
+            ui_nav_up(NULL, ui);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* ---------------- sidebar ---------------- */
+
+static void ui_sidebar_activate(GtkListBox *box, GtkListBoxRow *row,
+                                gpointer data) {
+    (void)box;
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(row), "atx-path");
+    if (!path) return;
+    AtxPlaceKind kind =
+        (AtxPlaceKind)GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "atx-kind"));
+    bool full_home = g_object_get_data(G_OBJECT(row), "atx-home-full") != NULL;
+    if (kind == ATX_PLACE_TRASH) {
+        char *files = atx_path_join(path, "files", NULL);
+        if (files && g_file_test(files, G_FILE_TEST_IS_DIR)) {
+            ui_navigate_at(ui, files);
+            g_free(files);
+            return;
+        }
+        g_free(files);
+    }
+    if (full_home) ui_navigate_at_home(ui, path, true);
+    else ui_navigate_at(ui, path);
+}
+
+static const char *place_icon(AtxPlaceKind kind) {
+    switch (kind) {
+        case ATX_PLACE_HOME: return "user-home-symbolic";
+        case ATX_PLACE_TRASH: return "user-trash-symbolic";
+        case ATX_PLACE_ROOT: return "drive-harddisk-symbolic";
+        case ATX_PLACE_MOUNT: return "drive-removable-media-symbolic";
+        case ATX_PLACE_BOOKMARK: return "folder-symbolic";
+        case ATX_PLACE_XDG: return "folder-symbolic";
+    }
+    return "folder-symbolic";
+}
+
+static const char *xdg_icon_for_label(const char *label) {
+    if (!label) return "folder-symbolic";
+    const char *mapped = atx_folder_symbolic_icon_for_name(label);
+    if (mapped) return mapped;
+    if (strstr(label, "Desktop")) return "user-desktop-symbolic";
+    if (strstr(label, "Download")) return "folder-download-symbolic";
+    if (strstr(label, "Document")) return "folder-documents-symbolic";
+    if (strstr(label, "Picture")) return "folder-pictures-symbolic";
+    if (strstr(label, "Music")) return "folder-music-symbolic";
+    if (strstr(label, "Video")) return "folder-videos-symbolic";
+    if (strstr(label, "Template")) return "folder-templates-symbolic";
+    return "folder-symbolic";
+}
+
+typedef struct {
+    char *path;
+    char *label;
+    char *icon;
+    AtxPlaceKind kind;
+    int def_cat;
+} SbCatItem;
+
+static void sb_item_free(gpointer p) {
+    SbCatItem *it = p;
+    if (!it) return;
+    g_free(it->path);
+    g_free(it->label);
+    g_free(it->icon);
+    g_free(it);
+}
+
+static bool ui_path_is_dir(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static SbCatItem *sb_catalog_find(GPtrArray *items, const char *path) {
+    for (guint i = 0; i < items->len; i++) {
+        SbCatItem *it = g_ptr_array_index(items, i);
+        if (strcmp(it->path, path) == 0) return it;
+    }
+    return NULL;
+}
+
+static SbCatItem *sb_catalog_add(GPtrArray *items, const char *path,
+                                 const char *label, const char *icon,
+                                 AtxPlaceKind kind, int def_cat) {
+    if (!path || !path[0]) return NULL;
+    SbCatItem *existing = sb_catalog_find(items, path);
+    if (existing) return existing;
+    SbCatItem *it = g_new0(SbCatItem, 1);
+    it->path = g_strdup(path);
+    it->label = g_strdup(label && label[0] ? label : path);
+    it->icon = g_strdup(icon ? icon : "folder-symbolic");
+    it->kind = kind;
+    it->def_cat = def_cat;
+    g_ptr_array_add(items, it);
+    return it;
+}
+
+static int ui_cmp_str(gconstpointer a, gconstpointer b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa ? sa : "", sb ? sb : "");
+}
+
+/* gvfs mount names encode the backend before ':'. Treat remote filesystems
+ * as Network and local-device backends (MTP, cameras, iOS) as Other devices. */
+static bool gvfs_name_is_network(const char *name) {
+    if (!name) return false;
+    static const char *const local[] = {
+        "mtp", "gphoto2", "afc", "ipod", "kindle", "android", "cdda",
+        "burn", "computer",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(local); i++) {
+        if (g_str_has_prefix(name, local[i])) return false;
+    }
+    static const char *const remote[] = {
+        "sftp", "smb", "dav", "ftp", "afp", "nfs", "network", "webdav",
+        "google-drive", "owncloud", "nextcloud", "gdrive", "onedrive",
+        "dropbox", "box", "sharepoint",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(remote); i++) {
+        if (g_str_has_prefix(name, remote[i])) return true;
+    }
+    return true;
+}
+
+static void ui_sidebar_populate(AtxUi *ui);
+
+static void ui_sidebar_catalog_gvfs(GPtrArray *items, bool network,
+                                    const char *icon, int cat) {
+    char dir[PATH_MAX];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0]) {
+        snprintf(dir, sizeof dir, "%s/gvfs", rt);
+    } else {
+        snprintf(dir, sizeof dir, "/run/user/%u/gvfs", (unsigned)getuid());
+    }
+    DIR *d = opendir(dir);
+    if (!d) return;
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (gvfs_name_is_network(de->d_name) != network) continue;
+        g_ptr_array_add(names, g_strdup(de->d_name));
+    }
+    closedir(d);
+    g_ptr_array_sort(names, ui_cmp_str);
+    for (guint i = 0; i < names->len; i++) {
+        const char *name = g_ptr_array_index(names, i);
+        char *path = g_build_filename(dir, name, NULL);
+        if (path && ui_path_is_dir(path))
+            sb_catalog_add(items, path, name, icon, ATX_PLACE_MOUNT, cat);
+        g_free(path);
+    }
+    g_ptr_array_free(names, TRUE);
+}
+
+/* Built-in movable entries: XDG folders, bookmarks, mounts and gvfs mounts. */
+static GPtrArray *ui_sidebar_catalog(AtxUi *ui) {
+    GPtrArray *items = g_ptr_array_new_with_free_func(sb_item_free);
+    if (ui->dirs.home && ui_path_is_dir(ui->dirs.home))
+        sb_catalog_add(items, ui->dirs.home, "Home", "user-home-symbolic",
+                       ATX_PLACE_HOME, ATX_SB_CAT_THISPC);
+    for (size_t i = 0; i < ui->places.count; i++) {
+        const AtxPlace *p = &ui->places.items[i];
+        if (!p->path) continue;
+        if (p->kind == ATX_PLACE_XDG || p->kind == ATX_PLACE_BOOKMARK) {
+            const char *icon = p->kind == ATX_PLACE_XDG
+                                   ? xdg_icon_for_label(p->label)
+                                   : place_icon(p->kind);
+            sb_catalog_add(items, p->path, p->label, icon, p->kind,
+                           ATX_SB_CAT_MAIN);
+        } else if (p->kind == ATX_PLACE_MOUNT) {
+            sb_catalog_add(items, p->path, p->label,
+                           "drive-removable-media-symbolic", ATX_PLACE_MOUNT,
+                           p->external ? ATX_SB_CAT_EXTERNAL
+                                       : ATX_SB_CAT_THISPC);
+        }
+    }
+    ui_sidebar_catalog_gvfs(items, false, "multimedia-player-symbolic",
+                            ATX_SB_CAT_DEVICES);
+    ui_sidebar_catalog_gvfs(items, true, "folder-remote-symbolic",
+                            ATX_SB_CAT_NETWORK);
+    return items;
+}
+
+static char ui_side_mime_path[] = "application/x-atex-path";
+static char ui_side_mime_text[] = "text/plain;charset=utf-8";
+static GtkTargetEntry ui_side_targets[] = {
+    {ui_side_mime_path, 0, 0},
+    {ui_side_mime_text, 0, 1},
+};
+
+static void ui_sidebar_drag_data_get(GtkWidget *widget, GdkDragContext *ctx,
+                                     GtkSelectionData *sel, guint info,
+                                     guint time, gpointer data) {
+    (void)ctx;
+    (void)info;
+    (void)time;
+    (void)data;
+    const char *path = g_object_get_data(G_OBJECT(widget), "atx-drag-path");
+    if (!path) return;
+    gtk_selection_data_set(sel, gtk_selection_data_get_target(sel), 8,
+                           (const guchar *)path, (int)strlen(path));
+}
+
+static GtkWidget *ui_sidebar_add_row(AtxUi *ui, const char *label,
+                                     const char *icon, const char *path,
+                                     AtxPlaceKind kind, bool child,
+                                     bool strong, int cat, bool movable,
+                                     bool full_home, int drop_role) {
+    GtkWidget *row = gtk_list_box_row_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 4);
+    if (child) gtk_widget_set_margin_start(box, 18);
+    GtkWidget *img = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_MENU);
+    GtkWidget *lbl = gtk_label_new(label);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    if (strong)
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl),
+                                    "atex-side-head");
+    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), lbl, TRUE, TRUE, 0);
+    if (movable && path) {
+        GtkWidget *eb = gtk_event_box_new();
+        gtk_event_box_set_visible_window(GTK_EVENT_BOX(eb), FALSE);
+        gtk_container_add(GTK_CONTAINER(eb), box);
+        gtk_container_add(GTK_CONTAINER(row), eb);
+        g_object_set_data_full(G_OBJECT(eb), "atx-drag-path", g_strdup(path),
+                               g_free);
+        gtk_drag_source_set(eb, GDK_BUTTON1_MASK, ui_side_targets,
+                            G_N_ELEMENTS(ui_side_targets),
+                            GDK_ACTION_MOVE | GDK_ACTION_COPY);
+        g_signal_connect(eb, "drag-data-get",
+                         G_CALLBACK(ui_sidebar_drag_data_get), ui);
+    } else {
+        gtk_container_add(GTK_CONTAINER(row), box);
+    }
+    gtk_widget_set_tooltip_text(row, path);
+    if (path) {
+        g_object_set_data_full(G_OBJECT(row), "atx-path", g_strdup(path),
+                               g_free);
+        g_object_set_data(G_OBJECT(row), "atx-kind",
+                          GINT_TO_POINTER((int)kind));
+    } else {
+        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    }
+    if (cat >= 0)
+        g_object_set_data(G_OBJECT(row), "atx-cat", GINT_TO_POINTER(cat));
+    if (movable) g_object_set_data(G_OBJECT(row), "atx-movable",
+                                   GINT_TO_POINTER(1));
+    if (full_home)
+        g_object_set_data(G_OBJECT(row), "atx-home-full", GINT_TO_POINTER(1));
+    if (drop_role)
+        g_object_set_data(G_OBJECT(row), "atx-drop-role",
+                          GINT_TO_POINTER(drop_role));
+    gtk_container_add(GTK_CONTAINER(ui->sidebar), row);
+    return row;
+}
+
+static GtkWidget *ui_sidebar_section_row(AtxUi *ui, const char *label,
+                                         const char *icon, int cat) {
+    GtkWidget *row = gtk_list_box_row_new();
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 4);
+    gtk_widget_set_margin_top(box, 4);
+    GtkWidget *img = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_MENU);
+    gtk_style_context_add_class(gtk_widget_get_style_context(img),
+                                "dim-label");
+    GtkWidget *lbl = gtk_label_new(label);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl),
+                                "atex-side-head");
+    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), lbl, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(row), box);
+    g_object_set_data(G_OBJECT(row), "atx-cat", GINT_TO_POINTER(cat));
+    gtk_container_add(GTK_CONTAINER(ui->sidebar), row);
+    return row;
+}
+
+static GtkWidget *ui_sidebar_placeholder_row(AtxUi *ui, const char *text,
+                                             int cat) {
+    GtkWidget *row = gtk_list_box_row_new();
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    GtkWidget *lbl = gtk_label_new(text);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_widget_set_margin_start(lbl, 26);
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl),
+                                "dim-label");
+    gtk_container_add(GTK_CONTAINER(row), lbl);
+    g_object_set_data(G_OBJECT(row), "atx-cat", GINT_TO_POINTER(cat));
+    gtk_container_add(GTK_CONTAINER(ui->sidebar), row);
+    return row;
+}
+
+static void ui_sidebar_sep_row(AtxUi *ui) {
+    GtkWidget *row = gtk_list_box_row_new();
+    gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_margin_top(sep, 6);
+    gtk_widget_set_margin_bottom(sep, 6);
+    gtk_widget_set_margin_start(sep, 8);
+    gtk_widget_set_margin_end(sep, 8);
+    gtk_container_add(GTK_CONTAINER(row), sep);
+    g_object_set_data(G_OBJECT(row), "atx-cat", GINT_TO_POINTER(-1));
+    g_object_set_data(G_OBJECT(row), "atx-drop-role", GINT_TO_POINTER(3));
+    gtk_container_add(GTK_CONTAINER(ui->sidebar), row);
+}
+
+static void ui_sidebar_clear_drop_marks(AtxUi *ui) {
+    if (!ui) return;
+    if (ui->sb_drop_row) {
+        GtkStyleContext *sc = gtk_widget_get_style_context(ui->sb_drop_row);
+        gtk_style_context_remove_class(sc, "drop-above");
+        gtk_style_context_remove_class(sc, "drop-below");
+        gtk_style_context_remove_class(sc, "drop-into");
+        ui->sb_drop_row = NULL;
+    }
+    ui->sb_drop_mode = 0;
+}
+
+static void ui_sidebar_drop_compute(AtxUi *ui, int sy, int *cat_out,
+                                    size_t *idx_out, int *mode_out,
+                                    GtkWidget **row_out) {
+    *cat_out = -1;
+    *idx_out = 0;
+    *mode_out = 0;
+    *row_out = NULL;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->sidebar));
+    if (!rows) return;
+    GtkWidget *first = NULL, *last = NULL, *target = NULL;
+    GtkAllocation fa = {0, 0, 0, 0}, la = {0, 0, 0, 0}, ta = {0, 0, 0, 0};
+    for (GList *l = rows; l; l = l->next) {
+        GtkWidget *w = GTK_WIDGET(l->data);
+        if (!gtk_widget_get_visible(w)) continue;
+        GtkAllocation a;
+        gtk_widget_get_allocation(w, &a);
+        if (!first) {
+            first = w;
+            fa = a;
+        }
+        last = w;
+        la = a;
+        if (sy >= a.y && sy < a.y + a.height) {
+            target = w;
+            ta = a;
+            break;
+        }
+    }
+    if (!target) {
+        if (sy < fa.y) {
+            target = first;
+            ta = fa;
+        } else {
+            target = last;
+            ta = la;
+        }
+    }
+    if (!target) {
+        g_list_free(rows);
+        return;
+    }
+    int cat = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(target), "atx-cat"));
+    bool movable = g_object_get_data(G_OBJECT(target), "atx-movable") != NULL;
+    int role = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(target),
+                                                 "atx-drop-role"));
+    int total = 0, before = 0;
+    bool seen = false;
+    if (cat >= 0) {
+        for (GList *l = rows; l; l = l->next) {
+            GtkWidget *w = GTK_WIDGET(l->data);
+            if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "atx-cat")) !=
+                cat)
+                continue;
+            if (!g_object_get_data(G_OBJECT(w), "atx-movable")) continue;
+            if (w == target) {
+                before = total;
+                seen = true;
+            }
+            total++;
+        }
+    }
+    int mode = 3;
+    size_t idx = 0;
+    if (role == 3) {
+        /* Separator between Main Menu and This PC. */
+        if (sy < ta.y + ta.height / 2) {
+            cat = ATX_SB_CAT_MAIN;
+            idx = 0;
+            for (GList *l = rows; l; l = l->next) {
+                GtkWidget *w = GTK_WIDGET(l->data);
+                if (GPOINTER_TO_INT(
+                        g_object_get_data(G_OBJECT(w), "atx-cat")) ==
+                        ATX_SB_CAT_MAIN &&
+                    g_object_get_data(G_OBJECT(w), "atx-movable"))
+                    idx++;
+            }
+        } else {
+            cat = ATX_SB_CAT_THISPC;
+            idx = 0;
+        }
+    } else if (cat >= 0 && movable) {
+        idx = (size_t)before + (sy > ta.y + ta.height / 2 ? 1 : 0);
+        (void)seen;
+        mode = sy > ta.y + ta.height / 2 ? 2 : 1;
+    } else if (cat >= 0 && role == 1) {
+        idx = 0;
+    } else if (cat >= 0) {
+        idx = (size_t)total;
+    }
+    g_list_free(rows);
+    if (cat < 0 || cat >= ATX_SB_CAT_COUNT) return;
+    *cat_out = cat;
+    *idx_out = idx;
+    *mode_out = mode;
+    *row_out = target;
+}
+
+static gboolean ui_sidebar_populate_idle(gpointer data) {
+    AtxUi *ui = data;
+    ui->sb_idle = 0;
+    ui_sidebar_populate(ui);
+    return G_SOURCE_REMOVE;
+}
+
+static bool ui_sidebar_apply_drop(AtxUi *ui, const char *path,
+                                  size_t drop_cat, size_t drop_idx) {
+    AtxError err;
+    atx_error_clear(&err);
+    char *norm = atx_path_normalize(path, &err);
+    if (!norm) {
+        ui_show_error(ui, &err);
+        return false;
+    }
+    if (!ui_path_is_dir(norm)) {
+        g_free(norm);
+        return false;
+    }
+    /* Materialize the current visible order (defaults + saved layout). */
+    AtxSidebarLayout next;
+    atx_sidebar_init(&next);
+    for (size_t hi = 0; hi < ui->sb_layout.hidden_count; hi++) {
+        AtxError herr;
+        atx_error_clear(&herr);
+        if (atx_sidebar_hide(&next, ui->sb_layout.hidden[hi], &herr) < 0) {
+            atx_sidebar_free(&next);
+            g_free(norm);
+            return false;
+        }
+    }
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ui->sidebar));
+    bool source_same_cat = false;
+    size_t source_index = 0;
+    size_t seen_src = 0;
+    for (GList *l = rows; l; l = l->next) {
+        GtkWidget *w = GTK_WIDGET(l->data);
+        const char *p = g_object_get_data(G_OBJECT(w), "atx-path");
+        bool movable = g_object_get_data(G_OBJECT(w), "atx-movable") != NULL;
+        int cat = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "atx-cat"));
+        if (movable && p && cat >= 0) {
+            if (strcmp(p, norm) == 0) {
+                source_same_cat = ((size_t)cat == drop_cat);
+                source_index = seen_src;
+            }
+            if (atx_sidebar_insert(&next, cat, (size_t)-1, p, &err) != 0 &&
+                err.code != 0) {
+                /* Layout limit reached; stop gracefully. */
+                g_list_free(rows);
+                atx_sidebar_free(&next);
+                g_free(norm);
+                return false;
+            }
+            if ((size_t)cat == drop_cat) seen_src++;
+        }
+    }
+    g_list_free(rows);
+    size_t idx = drop_idx;
+    if (source_same_cat && source_index < idx) idx--;
+    if (atx_sidebar_insert(&next, (int)drop_cat, idx, norm, &err) < 0) {
+        atx_sidebar_free(&next);
+        ui_show_error(ui, &err);
+        g_free(norm);
+        return false;
+    }
+    if (atx_sidebar_save(&next, &ui->dirs, &err) != 0) {
+        atx_sidebar_free(&next);
+        ui_show_error(ui, &err);
+        g_free(norm);
+        return false;
+    }
+    atx_sidebar_free(&ui->sb_layout);
+    ui->sb_layout = next;
+    g_free(norm);
+    if (!ui->sb_idle)
+        ui->sb_idle = g_idle_add(ui_sidebar_populate_idle, ui);
+    ui_set_status(ui, NULL, "Sidebar updated");
+    return true;
+}
+
+static gboolean ui_sidebar_drag_motion(GtkWidget *widget, GdkDragContext *ctx,
+                                       gint x, gint y, guint time,
+                                       gpointer data) {
+    AtxUi *ui = data;
+    int sx, sy;
+    gtk_widget_translate_coordinates(widget, ui->sidebar, x, y, &sx, &sy);
+    int cat, mode;
+    size_t idx;
+    GtkWidget *row = NULL;
+    ui_sidebar_drop_compute(ui, sy, &cat, &idx, &mode, &row);
+    ui_sidebar_clear_drop_marks(ui);
+    if (cat >= 0 && row) {
+        ui->sb_drop_row = row;
+        ui->sb_drop_mode = mode;
+        GtkStyleContext *sc = gtk_widget_get_style_context(row);
+        gtk_style_context_add_class(
+            sc, mode == 1 ? "drop-above" : (mode == 2 ? "drop-below" : "drop-into"));
+        gdk_drag_status(ctx, GDK_ACTION_MOVE, time);
+        return TRUE;
+    }
+    gdk_drag_status(ctx, 0, time);
+    return FALSE;
+}
+
+static void ui_sidebar_drag_leave(GtkWidget *widget, GdkDragContext *ctx,
+                                  guint time, gpointer data) {
+    (void)widget;
+    (void)ctx;
+    (void)time;
+    ui_sidebar_clear_drop_marks(data);
+}
+
+static gboolean ui_sidebar_drag_drop(GtkWidget *widget, GdkDragContext *ctx,
+                                     gint x, gint y, guint time,
+                                     gpointer data) {
+    AtxUi *ui = data;
+    (void)widget;
+    int sx, sy;
+    gtk_widget_translate_coordinates(widget, ui->sidebar, x, y, &sx, &sy);
+    int cat, mode;
+    size_t idx;
+    GtkWidget *row = NULL;
+    ui_sidebar_drop_compute(ui, sy, &cat, &idx, &mode, &row);
+    ui_sidebar_clear_drop_marks(ui);
+    if (cat < 0 || !row) {
+        gtk_drag_finish(ctx, FALSE, FALSE, time);
+        return FALSE;
+    }
+    ui->sb_pending_cat = cat;
+    ui->sb_pending_idx = idx;
+    GdkAtom target =
+        gdk_atom_intern_static_string("application/x-atex-path");
+    gtk_drag_get_data(widget, ctx, target, time);
+    return TRUE;
+}
+
+static void ui_sidebar_drag_data_received(GtkWidget *widget,
+                                          GdkDragContext *ctx, gint x, gint y,
+                                          GtkSelectionData *sel, guint info,
+                                          guint time, gpointer data) {
+    (void)widget;
+    (void)x;
+    (void)y;
+    (void)info;
+    AtxUi *ui = data;
+    const guchar *raw = gtk_selection_data_get_data(sel);
+    int len = gtk_selection_data_get_length(sel);
+    bool ok = false;
+    if (raw && len > 0 && len < PATH_MAX && ui->sb_pending_cat >= 0) {
+        char *path = g_strndup((const char *)raw, (gsize)len);
+        /* Strip a trailing newline from plain-text targets. */
+        size_t pl = strlen(path);
+        while (pl > 0 && (path[pl - 1] == '\n' || path[pl - 1] == '\r'))
+            path[--pl] = '\0';
+        ok = ui_sidebar_apply_drop(ui, path, (size_t)ui->sb_pending_cat,
+                                   ui->sb_pending_idx);
+        g_free(path);
+    }
+    ui->sb_pending_cat = -1;
+    gtk_drag_finish(ctx, ok, FALSE, time);
+}
+
+static GPtrArray **ui_sidebar_ordered(AtxUi *ui, GPtrArray *items) {
+    GPtrArray **lists = g_new0(GPtrArray *, ATX_SB_CAT_COUNT);
+    for (int c = 0; c < ATX_SB_CAT_COUNT; c++)
+        lists[c] = g_ptr_array_new();
+    GHashTable *placed = g_hash_table_new(g_str_hash, g_str_equal);
+    for (size_t i = 0; i < ui->sb_layout.count; i++) {
+        AtxSidebarItem *si = &ui->sb_layout.items[i];
+        SbCatItem *it = sb_catalog_find(items, si->path);
+        if (!it) {
+            if (!ui_path_is_dir(si->path)) continue;
+            const char *base = strrchr(si->path, '/');
+            base = base ? base + 1 : si->path;
+            it = sb_catalog_add(items, si->path, base,
+                                xdg_icon_for_label(base), ATX_PLACE_BOOKMARK,
+                                si->cat);
+        }
+        if (!it || !ui_path_is_dir(it->path)) continue;
+        if (g_hash_table_contains(placed, it->path)) continue;
+        if (atx_sidebar_is_hidden(&ui->sb_layout, it->path)) continue;
+        g_ptr_array_add(lists[si->cat], it);
+        g_hash_table_add(placed, it->path);
+    }
+    for (guint i = 0; i < items->len; i++) {
+        SbCatItem *it = g_ptr_array_index(items, i);
+        if (g_hash_table_contains(placed, it->path)) continue;
+        if (it->def_cat < 0 || it->def_cat >= ATX_SB_CAT_COUNT) continue;
+        if (!ui_path_is_dir(it->path)) continue;
+        if (atx_sidebar_is_hidden(&ui->sb_layout, it->path)) continue;
+        g_ptr_array_add(lists[it->def_cat], it);
+        g_hash_table_add(placed, it->path);
+    }
+    g_hash_table_destroy(placed);
+    return lists;
+}
+
+static void ui_sidebar_add_item_row(AtxUi *ui, SbCatItem *it, int cat) {
+    bool is_home = it->kind == ATX_PLACE_HOME;
+    ui_sidebar_add_row(ui, it->label, it->icon, it->path, it->kind, true,
+                       false, cat, true, is_home, is_home ? 1 : 0);
+}
+
+static void ui_sidebar_populate(AtxUi *ui) {
+    if (!ui->sidebar) return;
+    ui_sidebar_clear_drop_marks(ui);
+    GList *old = gtk_container_get_children(GTK_CONTAINER(ui->sidebar));
+    for (GList *l = old; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(old);
+
+    const AtxPlace *home = NULL, *trash = NULL;
+    for (size_t i = 0; i < ui->places.count; i++) {
+        const AtxPlace *p = &ui->places.items[i];
+        if (p->kind == ATX_PLACE_HOME && !home) home = p;
+        else if (p->kind == ATX_PLACE_TRASH && !trash) trash = p;
+    }
+    GPtrArray *items = ui_sidebar_catalog(ui);
+    GPtrArray **lists = ui_sidebar_ordered(ui, items);
+
+    /* Main Menu section. */
+    if (home)
+        ui_sidebar_add_row(ui, "Main Menu", "user-home-symbolic", home->path,
+                           ATX_PLACE_HOME, false, true, ATX_SB_CAT_MAIN,
+                           false, false, 0);
+    for (guint i = 0; i < lists[ATX_SB_CAT_MAIN]->len; i++)
+        ui_sidebar_add_item_row(ui, g_ptr_array_index(lists[ATX_SB_CAT_MAIN], i),
+                                ATX_SB_CAT_MAIN);
+    ui_sidebar_sep_row(ui);
+
+    /* This PC section: Home shows the full home folder. */
+    ui_sidebar_add_row(ui, "This PC", "computer-symbolic", "/",
+                       ATX_PLACE_ROOT, false, true, ATX_SB_CAT_THISPC, false,
+                       false, 0);
+    for (guint i = 0; i < lists[ATX_SB_CAT_THISPC]->len; i++)
+        ui_sidebar_add_item_row(
+            ui, g_ptr_array_index(lists[ATX_SB_CAT_THISPC], i),
+            ATX_SB_CAT_THISPC);
+    if (trash)
+        ui_sidebar_add_row(ui, trash->label ? trash->label : "Trash",
+                           "user-trash-symbolic",
+                           trash->path ? trash->path : "", ATX_PLACE_TRASH,
+                           true, false, ATX_SB_CAT_THISPC, false, false, 2);
+
+    /* Drop-friendly slots: External storage, Other devices, Network. */
+    static const int slot_cats[3] = {ATX_SB_CAT_EXTERNAL, ATX_SB_CAT_DEVICES,
+                                     ATX_SB_CAT_NETWORK};
+    static const char *slot_labels[3] = {"External storage", "Other devices",
+                                         "Network"};
+    static const char *slot_icons[3] = {"drive-removable-media-symbolic",
+                                        "multimedia-player-symbolic",
+                                        "network-workgroup-symbolic"};
+    static const char *slot_empty[3] = {"No external devices", "No devices",
+                                        "No network locations"};
+    for (int c = 0; c < 3; c++) {
+        int cat = slot_cats[c];
+        ui_sidebar_section_row(ui, slot_labels[c], slot_icons[c], cat);
+        for (guint i = 0; i < lists[cat]->len; i++)
+            ui_sidebar_add_item_row(ui, g_ptr_array_index(lists[cat], i), cat);
+        if (lists[cat]->len == 0)
+            ui_sidebar_placeholder_row(ui, slot_empty[c], cat);
+    }
+
+    for (int c = 0; c < ATX_SB_CAT_COUNT; c++) g_ptr_array_free(lists[c], TRUE);
+    g_free(lists);
+    g_ptr_array_free(items, TRUE);
+    gtk_widget_show_all(ui->sidebar);
+    ui_sync_sidebar(ui);
+}
+
+static void ui_sidebar_ctx_open(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(item), "atx-open-path");
+    if (!path) return;
+    AtxPlaceKind kind = (AtxPlaceKind)GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(item), "atx-open-kind"));
+    if (kind == ATX_PLACE_TRASH) {
+        char *files = atx_path_join(path, "files", NULL);
+        if (files && g_file_test(files, G_FILE_TEST_IS_DIR)) {
+            ui_navigate_at(ui, files);
+            g_free(files);
+            return;
+        }
+        g_free(files);
+    }
+    if (g_object_get_data(G_OBJECT(item), "atx-open-full"))
+        ui_navigate_at_home(ui, path, true);
+    else
+        ui_navigate_at(ui, path);
+}
+
+static void ui_sidebar_ctx_copy_path(GtkMenuItem *item, gpointer data) {
+    (void)data;
+    const char *path = g_object_get_data(G_OBJECT(item), "atx-copy-path");
+    if (!path) return;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (cb) gtk_clipboard_set_text(cb, path, -1);
+}
+
+static void ui_sidebar_ctx_remove(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    const char *path = g_object_get_data(G_OBJECT(item), "atx-remove-path");
+    if (!path) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_sidebar_hide(&ui->sb_layout, path, &err) < 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    if (atx_sidebar_save(&ui->sb_layout, &ui->dirs, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    if (!ui->sb_idle)
+        ui->sb_idle = g_idle_add(ui_sidebar_populate_idle, ui);
+    ui_set_status(ui, NULL, "Removed from sidebar");
+}
+
+static void ui_more_reset_sidebar(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    atx_sidebar_clear(&ui->sb_layout);
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_sidebar_save(&ui->sb_layout, &ui->dirs, &err) != 0) {
+        ui_show_error(ui, &err);
+        return;
+    }
+    if (!ui->sb_idle)
+        ui->sb_idle = g_idle_add(ui_sidebar_populate_idle, ui);
+    ui_set_status(ui, NULL, "Sidebar reset");
+}
+
+static gboolean ui_sidebar_context(GtkWidget *widget, GdkEventButton *ev,
+                                   gpointer data) {
+    AtxUi *ui = data;
+    if (ev->type != GDK_BUTTON_PRESS || ev->button != 3) return FALSE;
+    /* The press is propagated from a child window, so ev->y is not in
+     * sidebar coordinates; locate the pointer inside the sidebar instead. */
+    int px = 0, py = 0, sx = 0, sy = 0;
+    GdkWindow *win = gtk_widget_get_window(widget);
+    GdkSeat *seat =
+        gdk_display_get_default_seat(gdk_display_get_default());
+    GdkDevice *ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+    if (win && ptr)
+        gdk_window_get_device_position(win, ptr, &px, &py, NULL);
+    gtk_widget_translate_coordinates(widget, ui->sidebar, px, py, &sx, &sy);
+    GtkListBoxRow *row =
+        gtk_list_box_get_row_at_y(GTK_LIST_BOX(ui->sidebar), sy);
+    if (!row) return FALSE;
+    const char *path = g_object_get_data(G_OBJECT(row), "atx-path");
+    if (!path) return FALSE;
+    AtxPlaceKind kind = (AtxPlaceKind)GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(row), "atx-kind"));
+    bool movable = g_object_get_data(G_OBJECT(row), "atx-movable") != NULL;
+    bool full_home = g_object_get_data(G_OBJECT(row), "atx-home-full") != NULL;
+    g_free(ui->ctx_target);
+    ui->ctx_target = g_strdup(path);
+
+    GtkWidget *menu = gtk_menu_new();
+    GtkWidget *open = gtk_menu_item_new_with_label("Open");
+    g_object_set_data_full(G_OBJECT(open), "atx-open-path", g_strdup(path),
+                           g_free);
+    g_object_set_data(G_OBJECT(open), "atx-open-kind",
+                      GINT_TO_POINTER((int)kind));
+    if (full_home)
+        g_object_set_data(G_OBJECT(open), "atx-open-full", GINT_TO_POINTER(1));
+    g_signal_connect(open, "activate", G_CALLBACK(ui_sidebar_ctx_open), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), open);
+    GtkWidget *copy_path = gtk_menu_item_new_with_label("Copy Path");
+    g_object_set_data_full(G_OBJECT(copy_path), "atx-copy-path",
+                           g_strdup(path), g_free);
+    g_signal_connect(copy_path, "activate",
+                     G_CALLBACK(ui_sidebar_ctx_copy_path), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), copy_path);
+
+    struct stat st;
+    bool is_dir = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    if (is_dir && ui_home_child(ui, path)) {
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                              gtk_separator_menu_item_new());
+        bool pinned = atx_pin_contains(&ui->pins, path);
+        GtkWidget *pin = gtk_menu_item_new_with_label(
+            pinned ? "Unpin from Quick access" : "Pin to Quick access");
+        g_object_set_data_full(G_OBJECT(pin), "atx-pin-path", g_strdup(path),
+                               g_free);
+        g_signal_connect(pin, "activate", G_CALLBACK(ui_ctx_pin_toggle), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), pin);
+    }
+    if (is_dir && kind != ATX_PLACE_TRASH) {
+        bool fav = atx_fav_contains(&ui->fav, path);
+        GtkWidget *favitem = gtk_menu_item_new_with_label(
+            fav ? "Remove from Favorites" : "Add to Favorites");
+        g_object_set_data_full(G_OBJECT(favitem), "atx-fav-path",
+                               g_strdup(path), g_free);
+        g_signal_connect(favitem, "activate", G_CALLBACK(ui_ctx_fav_toggle),
+                         ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), favitem);
+    }
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                          gtk_separator_menu_item_new());
+    const char *cur_desc = atx_desc_get(&ui->desc, path);
+    GtkWidget *desc = gtk_menu_item_new_with_label(
+        cur_desc ? "Edit Description\xe2\x80\xa6" : "Add Description\xe2\x80\xa6");
+    g_signal_connect(desc, "activate", G_CALLBACK(ui_ctx_edit_desc), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), desc);
+    GtkWidget *rmdesc = gtk_menu_item_new_with_label("Remove Description");
+    gtk_widget_set_sensitive(rmdesc, cur_desc != NULL);
+    g_signal_connect(rmdesc, "activate", G_CALLBACK(ui_ctx_remove_desc), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), rmdesc);
+
+    if (movable) {
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                              gtk_separator_menu_item_new());
+        GtkWidget *rm = gtk_menu_item_new_with_label("Remove from Sidebar");
+        g_object_set_data_full(G_OBJECT(rm), "atx-remove-path",
+                               g_strdup(path), g_free);
+        g_signal_connect(rm, "activate", G_CALLBACK(ui_sidebar_ctx_remove),
+                         ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), rm);
+    }
+    gtk_widget_show_all(menu);
+    gtk_menu_attach_to_widget(GTK_MENU(menu), widget, NULL);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)ev);
+    return TRUE;
+}
+
+static void ui_build_sidebar(AtxUi *ui) {
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    ui->sidebar_scroll = scroll;
+    gtk_style_context_add_class(gtk_widget_get_style_context(scroll),
+                                "atex-sidebar-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll, 214, -1);
+    ui->sidebar = gtk_list_box_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->sidebar),
+                                "atex-sidebar");
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(ui->sidebar),
+                                    GTK_SELECTION_SINGLE);
+    gtk_widget_set_size_request(ui->sidebar, 210, -1);
+    g_signal_connect(ui->sidebar, "row-activated",
+                     G_CALLBACK(ui_sidebar_activate), ui);
+    gtk_widget_add_events(scroll, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(scroll, "button-press-event",
+                     G_CALLBACK(ui_sidebar_context), ui);
+    gtk_drag_dest_set(scroll, 0, ui_side_targets,
+                      G_N_ELEMENTS(ui_side_targets),
+                      GDK_ACTION_MOVE | GDK_ACTION_COPY);
+    g_signal_connect(scroll, "drag-motion",
+                     G_CALLBACK(ui_sidebar_drag_motion), ui);
+    g_signal_connect(scroll, "drag-leave",
+                     G_CALLBACK(ui_sidebar_drag_leave), ui);
+    g_signal_connect(scroll, "drag-drop", G_CALLBACK(ui_sidebar_drag_drop), ui);
+    g_signal_connect(scroll, "drag-data-received",
+                     G_CALLBACK(ui_sidebar_drag_data_received), ui);
+    ui_sidebar_populate(ui);
+    gtk_container_add(GTK_CONTAINER(scroll), ui->sidebar);
+    g_object_set_data(G_OBJECT(ui->sidebar), "atx-scroll", scroll);
+}
+
+static GtkWidget *ui_icon_button(const char *icon_name, const char *fallback,
+                                 const char *tooltip) {
+    GtkWidget *btn = gtk_button_new();
+    GtkIconTheme *theme = gtk_icon_theme_get_default();
+    if (theme && gtk_icon_theme_has_icon(theme, icon_name)) {
+        GtkWidget *img = gtk_image_new_from_icon_name(icon_name,
+                                                      GTK_ICON_SIZE_BUTTON);
+        gtk_container_add(GTK_CONTAINER(btn), img);
+    } else {
+        gtk_button_set_label(GTK_BUTTON(btn), fallback);
+    }
+    gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(btn, tooltip);
+    return btn;
+}
+
+static void ui_menu_add(GtkWidget *menu, const char *label, GCallback cb,
+                        gpointer data) {
+    GtkWidget *item = gtk_menu_item_new_with_label(label);
+    if (cb) g_signal_connect(item, "activate", cb, data);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+}
+
+static void ui_menu_sep(GtkWidget *menu) {
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+}
+
+static gboolean ui_menu_hover_open(gpointer data) {
+    GtkWidget *btn = data;
+    g_object_set_data(G_OBJECT(btn), "atx-hover-id", NULL);
+    if (!gtk_widget_get_mapped(btn) || !gtk_widget_get_sensitive(btn))
+        return G_SOURCE_REMOVE;
+    GtkWidget *menu = g_object_get_data(G_OBJECT(btn), "atx-menu");
+    GdkWindow *win = gtk_widget_get_window(btn);
+    if (menu && win && !gtk_widget_get_visible(menu)) {
+        GdkEvent *ev = gdk_event_new(GDK_BUTTON_PRESS);
+        ev->button.window = g_object_ref(win);
+        ev->button.send_event = TRUE;
+        ev->button.time = GDK_CURRENT_TIME;
+        GdkSeat *seat =
+            gdk_display_get_default_seat(gtk_widget_get_display(btn));
+        GdkDevice *ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+        if (ptr) gdk_event_set_device(ev, ptr);
+        gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_WEST,
+                                 GDK_GRAVITY_NORTH_WEST, ev);
+        gdk_event_free(ev);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void ui_menu_hover_cancel(GtkWidget *btn) {
+    guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(btn),
+                                                  "atx-hover-id"));
+    if (id) {
+        g_source_remove(id);
+        g_object_set_data(G_OBJECT(btn), "atx-hover-id", NULL);
+    }
+}
+
+static gboolean ui_menu_hover_enter(GtkWidget *w, GdkEventCrossing *ev,
+                                    gpointer data) {
+    (void)ev;
+    (void)data;
+    if (ev->detail == GDK_NOTIFY_INFERIOR) return FALSE;
+    if (!gtk_widget_get_sensitive(w)) return FALSE;
+    if (g_object_get_data(G_OBJECT(w), "atx-hover-id")) return FALSE;
+    guint id = g_timeout_add(240, ui_menu_hover_open, w);
+    g_object_set_data(G_OBJECT(w), "atx-hover-id", GUINT_TO_POINTER(id));
+    return FALSE;
+}
+
+static gboolean ui_menu_hover_leave(GtkWidget *w, GdkEventCrossing *ev,
+                                    gpointer data) {
+    (void)ev;
+    (void)data;
+    ui_menu_hover_cancel(w);
+    return FALSE;
+}
+
+static void ui_menu_hover_destroy(GtkWidget *w, gpointer data) {
+    (void)data;
+    ui_menu_hover_cancel(w);
+}
+
+static GtkWidget *ui_menu_button(const char *icon_name, const char *label,
+                                 GtkWidget *menu) {
+    GtkWidget *mb = gtk_menu_button_new();
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkIconTheme *theme = gtk_icon_theme_get_default();
+    if (icon_name && theme && gtk_icon_theme_has_icon(theme, icon_name)) {
+        gtk_box_pack_start(GTK_BOX(box),
+                           gtk_image_new_from_icon_name(icon_name,
+                                                        GTK_ICON_SIZE_MENU),
+                           FALSE, FALSE, 0);
+    }
+    if (label) gtk_box_pack_start(GTK_BOX(box), gtk_label_new(label), FALSE,
+                                  FALSE, 0);
+    gtk_widget_show_all(box);
+    gtk_container_add(GTK_CONTAINER(mb), box);
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(mb), menu);
+    gtk_widget_set_tooltip_text(mb, label);
+    g_object_set_data(G_OBJECT(mb), "atx-menu", menu);
+    gtk_widget_add_events(mb, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(mb, "enter-notify-event", G_CALLBACK(ui_menu_hover_enter),
+                     NULL);
+    g_signal_connect(mb, "leave-notify-event", G_CALLBACK(ui_menu_hover_leave),
+                     NULL);
+    g_signal_connect(mb, "destroy", G_CALLBACK(ui_menu_hover_destroy), NULL);
+    return mb;
+}
+
+static gboolean ui_window_focus_in(GtkWidget *widget, GdkEventFocus *ev,
+                                   gpointer data) {
+    (void)widget;
+    (void)ev;
+    AtxUi *ui = data;
+    if (ui->watch_manual && ui->nav.current) ui_reload(ui);
+    return FALSE;
+}
+
+/* ---- command bar menu callbacks ---- */
+
+static void ui_sort_item(GtkMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "atx-key"));
+    ui_on_sort_changed(NULL, key, ui);
+}
+
+static void ui_view_menu_toggled(GtkCheckMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->syncing_view) return;
+    if (!gtk_check_menu_item_get_active(item)) return;
+    if (ui_home_quick(ui)) {
+        ui_update_view_controls(ui);
+        return;
+    }
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "atx-mode"));
+    if (ui->cfg.view == (AtxViewMode)mode) return;
+    ui->cfg.view = (AtxViewMode)mode;
+    atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view), ui->cfg.view);
+}
+
+static void ui_hidden_apply(AtxUi *ui, bool active) {
+    if (active == ui->cfg.show_hidden) return;
+    ui->syncing_hidden = true;
+    ui->cfg.show_hidden = active;
+    if (ui->hidden_item)
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->hidden_item),
+                                       active);
+    if (ui->hidden_btn)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->hidden_btn), active);
+    ui->syncing_hidden = false;
+    ui_reload(ui);
+}
+
+static void ui_hidden_menu_toggled(GtkCheckMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->syncing_hidden) return;
+    ui_hidden_apply(ui, gtk_check_menu_item_get_active(item));
+}
+
+static void ui_hidden_btn_toggled(GtkToggleButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->syncing_hidden) return;
+    ui_hidden_apply(ui, gtk_toggle_button_get_active(btn));
+}
+
+static void ui_filter_clear_item(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
+}
+
+static void ui_details_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (ui_home_quick(ui)) {
+        ui_update_view_controls(ui);
+        return;
+    }
+    if (ui->cfg.view == ATX_VIEW_DETAILS) return;
+    ui->cfg.view = ATX_VIEW_DETAILS;
+    atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view), ATX_VIEW_DETAILS);
+    if (ui->view_btns[0])
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->view_btns[0]),
+                                       TRUE);
+}
+
+static GtkWidget *ui_combo_new(const char *const ids[],
+                               const char *const labels[], int count,
+                               const char *active_id) {
+    GtkListStore *store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    for (int i = 0; i < count; i++) {
+        GtkTreeIter it;
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, ids[i], 1, labels[i], -1);
+    }
+    GtkWidget *combo = gtk_combo_box_new_with_model(GTK_TREE_MODEL(store));
+    g_object_unref(store);
+    GtkCellRenderer *cell = gtk_cell_renderer_text_new();
+    gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(combo), cell, TRUE);
+    gtk_cell_layout_add_attribute(GTK_CELL_LAYOUT(combo), cell, "text", 1);
+    for (int i = 0; i < count; i++) {
+        if (active_id && strcmp(ids[i], active_id) == 0) {
+            gtk_combo_box_set_active(GTK_COMBO_BOX(combo), i);
+            break;
+        }
+    }
+    return combo;
+}
+
+static char *ui_combo_get_id(GtkWidget *combo) {
+    if (!combo) return NULL;
+    GtkTreeIter it;
+    if (!gtk_combo_box_get_active_iter(GTK_COMBO_BOX(combo), &it)) return NULL;
+    GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
+    char *id = NULL;
+    gtk_tree_model_get(model, &it, 0, &id, -1);
+    return id;
+}
+
+static void ui_combo_set_id(GtkWidget *combo, const char *id) {
+    if (!combo || !id) return;
+    GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
+    GtkTreeIter it;
+    int idx = 0;
+    gboolean ok = gtk_tree_model_get_iter_first(model, &it);
+    while (ok) {
+        char *cur = NULL;
+        gtk_tree_model_get(model, &it, 0, &cur, -1);
+        bool match = cur && strcmp(cur, id) == 0;
+        g_free(cur);
+        if (match) {
+            gtk_combo_box_set_active(GTK_COMBO_BOX(combo), idx);
+            return;
+        }
+        idx++;
+        ok = gtk_tree_model_iter_next(model, &it);
+    }
+}
+
+/* Color slots: window, surface, sidebar, header, text, accent, selection
+ * text, border. */
+enum {
+    UI_COLOR_BG = 0,
+    UI_COLOR_SURFACE,
+    UI_COLOR_SIDEBAR,
+    UI_COLOR_HEADER,
+    UI_COLOR_TEXT,
+    UI_COLOR_ACCENT,
+    UI_COLOR_SEL_TEXT,
+    UI_COLOR_BORDER,
+    UI_COLOR_COUNT
+};
+
+static const char *const ui_color_labels[UI_COLOR_COUNT] = {
+    "Window background", "Content background", "Sidebar background",
+    "Header / toolbar",   "Text",               "Accent / selection",
+    "Selection text",     "Borders",
+};
+
+static const char *const ui_color_theme_names[UI_COLOR_COUNT] = {
+    "theme_bg_color",       "theme_base_color",
+    "theme_bg_color",       "theme_bg_color",
+    "theme_fg_color",       "theme_selected_bg_color",
+    "theme_selected_fg_color", "borders",
+};
+
+static char *ui_cfg_color_slot(AtxConfig *cfg, int slot) {
+    switch (slot) {
+        case UI_COLOR_BG: return cfg->color_bg;
+        case UI_COLOR_SURFACE: return cfg->color_surface;
+        case UI_COLOR_SIDEBAR: return cfg->color_sidebar;
+        case UI_COLOR_HEADER: return cfg->color_header;
+        case UI_COLOR_TEXT: return cfg->color_text;
+        case UI_COLOR_ACCENT: return cfg->color_accent;
+        case UI_COLOR_SEL_TEXT: return cfg->color_selection_text;
+        case UI_COLOR_BORDER: return cfg->color_border;
+        default: return NULL;
+    }
+}
+
+static const char *ui_preset_color_value(const AtxThemePreset *p, int slot) {
+    if (!p) return NULL;
+    switch (slot) {
+        case UI_COLOR_BG: return p->bg;
+        case UI_COLOR_SURFACE: return p->surface;
+        case UI_COLOR_SIDEBAR: return p->sidebar;
+        case UI_COLOR_HEADER: return p->header;
+        case UI_COLOR_TEXT: return p->text;
+        case UI_COLOR_ACCENT: return p->accent;
+        case UI_COLOR_SEL_TEXT: return p->selection_text;
+        case UI_COLOR_BORDER: return p->border;
+        default: return NULL;
+    }
+}
+
+static void ui_copy_color(char *dst, const char *hex) {
+    char norm[ATX_COLOR_LEN];
+    if (atx_color_parse_hex(hex, norm))
+        memcpy(dst, norm, ATX_COLOR_LEN);
+    else
+        dst[0] = '\0';
+}
+
+static void ui_apply_preset(AtxConfig *cfg, const AtxThemePreset *p) {
+    if (!cfg || !p) return;
+    snprintf(cfg->theme, sizeof cfg->theme, "%s", p->id);
+    for (int i = 0; i < UI_COLOR_COUNT; i++)
+        ui_copy_color(ui_cfg_color_slot(cfg, i), ui_preset_color_value(p, i));
+}
+
+static void ui_rgba_to_hex(const GdkRGBA *c, char out[ATX_COLOR_LEN]) {
+    int r = (int)(c->red * 255.0 + 0.5);
+    int g = (int)(c->green * 255.0 + 0.5);
+    int b = (int)(c->blue * 255.0 + 0.5);
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    snprintf(out, ATX_COLOR_LEN, "#%02x%02x%02x", r, g, b);
+}
+
+static void ui_set_color_button(GtkWidget *btn, const char *hex) {
+    if (!btn || !hex || !hex[0]) return;
+    GdkRGBA c;
+    if (gdk_rgba_parse(&c, hex)) {
+        c.alpha = 1.0;
+        gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(btn), &c);
+    }
+}
+
+static void ui_system_color(const AtxUi *ui, int slot,
+                            char out[ATX_COLOR_LEN]) {
+    const AtxThemePreset *fb = atx_theme_find("light");
+    const char *fallback = fb ? ui_preset_color_value(fb, slot) : "#808080";
+    GdkRGBA c;
+    GtkWidget *w = ui && ui->window ? ui->window
+                                    : (ui ? ui->view : NULL);
+    if (w && slot >= 0 && slot < UI_COLOR_COUNT &&
+        gtk_style_context_lookup_color(gtk_widget_get_style_context(w),
+                                       ui_color_theme_names[slot], &c)) {
+        ui_rgba_to_hex(&c, out);
+        return;
+    }
+    ui_copy_color(out, fallback);
+}
+
+static void ui_settings_sync_colors(AtxUi *ui) {
+    if (!ui || !ui->settings_dialog) return;
+    bool system = strcmp(ui->cfg.theme, "system") == 0;
+    for (int i = 0; i < UI_COLOR_COUNT; i++) {
+        char hex[ATX_COLOR_LEN];
+        if (system) {
+            ui_system_color(ui, i, hex);
+        } else {
+            snprintf(hex, sizeof hex, "%s", ui_cfg_color_slot(&ui->cfg, i));
+        }
+        ui_set_color_button(ui->settings_colors[i], hex);
+    }
+}
+
+static void ui_settings_sync_controls(AtxUi *ui) {
+    if (!ui || !ui->settings_dialog) return;
+    bool old = ui->settings_syncing;
+    ui->settings_syncing = true;
+    if (ui->settings_scale) {
+        gtk_range_set_value(GTK_RANGE(ui->settings_scale), ui->cfg.icon_size);
+    }
+    if (ui->settings_value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d px", ui->cfg.icon_size);
+        gtk_label_set_text(GTK_LABEL(ui->settings_value), buf);
+    }
+    ui_combo_set_id(ui->settings_theme_combo, ui->cfg.theme);
+    const char *density = ui->cfg.density == ATX_DENSITY_COMPACT
+                              ? "compact"
+                              : (ui->cfg.density == ATX_DENSITY_COMFORTABLE
+                                     ? "comfortable"
+                                     : "normal");
+    ui_combo_set_id(ui->settings_density_combo, density);
+    if (ui->settings_sidebar_scale) {
+        int w = ui->cfg.sidebar_width;
+        if (w < 160) w = 160;
+        if (w > 400) w = 400;
+        gtk_range_set_value(GTK_RANGE(ui->settings_sidebar_scale), w);
+        if (ui->settings_sidebar_value) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d px", w);
+            gtk_label_set_text(GTK_LABEL(ui->settings_sidebar_value), buf);
+        }
+    }
+    const char *view = ui->cfg.view == ATX_VIEW_DETAILS
+                           ? "details"
+                           : (ui->cfg.view == ATX_VIEW_LIST ? "list" : "grid");
+    ui_combo_set_id(ui->settings_view_combo, view);
+    if (ui->settings_hidden_check) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->settings_hidden_check),
+                                     ui->cfg.show_hidden);
+    }
+    if (ui->settings_transparency_scale) {
+        int t = ui->cfg.header_transparency;
+        if (t < 0) t = 0;
+        if (t > 80) t = 80;
+        gtk_range_set_value(GTK_RANGE(ui->settings_transparency_scale), t);
+        if (ui->settings_transparency_value) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d%%", t);
+            gtk_label_set_text(GTK_LABEL(ui->settings_transparency_value), buf);
+        }
+    }
+    if (ui->settings_blur_check) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->settings_blur_check),
+                                     ui->cfg.header_blur);
+    }
+    ui_settings_sync_colors(ui);
+    ui->settings_syncing = old;
+}
+
+static void ui_settings_size_changed(GtkRange *range, gpointer data) {
+    AtxUi *ui = data;
+    int px = (int)(gtk_range_get_value(range) + 0.5);
+    ui->cfg.icon_size = px;
+    if (ui->settings_value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d px", px);
+        gtk_label_set_text(GTK_LABEL(ui->settings_value), buf);
+    }
+    if (ui->view)
+        atx_file_view_set_icon_size(ATX_FILE_VIEW(ui->view), px);
+}
+
+static void ui_settings_theme_changed(GtkComboBox *combo, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    char *id = ui_combo_get_id(GTK_WIDGET(combo));
+    if (!id) return;
+    if (strcmp(id, "system") == 0) {
+        snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "system");
+        memset(ui->cfg.color_bg, 0, sizeof ui->cfg.color_bg);
+        memset(ui->cfg.color_surface, 0, sizeof ui->cfg.color_surface);
+        memset(ui->cfg.color_sidebar, 0, sizeof ui->cfg.color_sidebar);
+        memset(ui->cfg.color_header, 0, sizeof ui->cfg.color_header);
+        memset(ui->cfg.color_text, 0, sizeof ui->cfg.color_text);
+        memset(ui->cfg.color_accent, 0, sizeof ui->cfg.color_accent);
+        memset(ui->cfg.color_selection_text, 0,
+               sizeof ui->cfg.color_selection_text);
+        memset(ui->cfg.color_border, 0, sizeof ui->cfg.color_border);
+    } else if (strcmp(id, "custom") == 0) {
+        snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "custom");
+        for (int i = 0; i < UI_COLOR_COUNT; i++) {
+            GdkRGBA c = {0, 0, 0, 1};
+            if (ui->settings_colors[i])
+                gtk_color_chooser_get_rgba(
+                    GTK_COLOR_CHOOSER(ui->settings_colors[i]), &c);
+            ui_rgba_to_hex(&c, ui_cfg_color_slot(&ui->cfg, i));
+        }
+    } else {
+        const AtxThemePreset *p = atx_theme_find(id);
+        if (!p) {
+            g_free(id);
+            return;
+        }
+        ui_apply_preset(&ui->cfg, p);
+    }
+    g_free(id);
+    ui_apply_appearance(ui);
+    ui->settings_syncing = true;
+    ui_settings_sync_colors(ui);
+    ui->settings_syncing = false;
+}
+
+static void ui_settings_color_changed(GtkColorButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (ui->settings_syncing || !ui->settings_dialog) return;
+    for (int i = 0; i < UI_COLOR_COUNT; i++) {
+        if (!ui->settings_colors[i]) continue;
+        GdkRGBA c = {0, 0, 0, 1};
+        gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(ui->settings_colors[i]),
+                                   &c);
+        ui_rgba_to_hex(&c, ui_cfg_color_slot(&ui->cfg, i));
+    }
+    snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "custom");
+    ui->settings_syncing = true;
+    ui_combo_set_id(ui->settings_theme_combo, "custom");
+    ui->settings_syncing = false;
+    ui_apply_appearance(ui);
+}
+
+static void ui_settings_density_changed(GtkComboBox *combo, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    char *id = ui_combo_get_id(GTK_WIDGET(combo));
+    if (!id) return;
+    if (strcmp(id, "compact") == 0)
+        ui->cfg.density = ATX_DENSITY_COMPACT;
+    else if (strcmp(id, "comfortable") == 0)
+        ui->cfg.density = ATX_DENSITY_COMFORTABLE;
+    else
+        ui->cfg.density = ATX_DENSITY_NORMAL;
+    g_free(id);
+    ui_apply_appearance(ui);
+}
+
+static void ui_settings_sidebar_changed(GtkRange *range, gpointer data) {
+    AtxUi *ui = data;
+    int px = (int)(gtk_range_get_value(range) + 0.5);
+    if (px < 160) px = 160;
+    if (px > 400) px = 400;
+    ui->cfg.sidebar_width = px;
+    if (ui->settings_sidebar_value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d px", px);
+        gtk_label_set_text(GTK_LABEL(ui->settings_sidebar_value), buf);
+    }
+    ui_apply_sidebar_width(ui);
+}
+
+static void ui_apply_default_view(AtxUi *ui) {
+    if (!ui || !ui->view) return;
+    if (!ui_home_quick(ui))
+        atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view), ui->cfg.view);
+    if (ui->view_btns[(int)ui->cfg.view]) {
+        ui->syncing_view = true;
+        gtk_check_menu_item_set_active(
+            GTK_CHECK_MENU_ITEM(ui->view_btns[(int)ui->cfg.view]), TRUE);
+        ui->syncing_view = false;
+    }
+    ui_update_view_controls(ui);
+}
+
+static void ui_settings_view_changed(GtkComboBox *combo, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    char *id = ui_combo_get_id(GTK_WIDGET(combo));
+    if (!id) return;
+    if (strcmp(id, "details") == 0)
+        ui->cfg.view = ATX_VIEW_DETAILS;
+    else if (strcmp(id, "list") == 0)
+        ui->cfg.view = ATX_VIEW_LIST;
+    else
+        ui->cfg.view = ATX_VIEW_GRID;
+    g_free(id);
+    ui_apply_default_view(ui);
+}
+
+static void ui_settings_hidden_toggled(GtkToggleButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing || ui->syncing_hidden) return;
+    ui_hidden_apply(ui, gtk_toggle_button_get_active(btn));
+}
+
+static void ui_settings_transparency_changed(GtkRange *range, gpointer data) {
+    AtxUi *ui = data;
+    int pct = (int)(gtk_range_get_value(range) + 0.5);
+    if (pct < 0) pct = 0;
+    if (pct > 80) pct = 80;
+    ui->cfg.header_transparency = pct;
+    if (ui->settings_transparency_value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d%%", pct);
+        gtk_label_set_text(GTK_LABEL(ui->settings_transparency_value), buf);
+    }
+    if (!ui->settings_syncing) ui_apply_appearance(ui);
+}
+
+static void ui_settings_blur_toggled(GtkToggleButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    ui->cfg.header_blur = gtk_toggle_button_get_active(btn);
+    ui_apply_appearance(ui);
+}
+
+static void ui_settings_reset_theme(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    snprintf(ui->cfg.theme, sizeof ui->cfg.theme, "%s", "system");
+    memset(ui->cfg.color_bg, 0, sizeof ui->cfg.color_bg);
+    memset(ui->cfg.color_surface, 0, sizeof ui->cfg.color_surface);
+    memset(ui->cfg.color_sidebar, 0, sizeof ui->cfg.color_sidebar);
+    memset(ui->cfg.color_header, 0, sizeof ui->cfg.color_header);
+    memset(ui->cfg.color_text, 0, sizeof ui->cfg.color_text);
+    memset(ui->cfg.color_accent, 0, sizeof ui->cfg.color_accent);
+    memset(ui->cfg.color_selection_text, 0,
+           sizeof ui->cfg.color_selection_text);
+    memset(ui->cfg.color_border, 0, sizeof ui->cfg.color_border);
+    ui->cfg.header_transparency = 0;
+    ui->cfg.header_blur = false;
+    ui_apply_appearance(ui);
+    ui_settings_sync_controls(ui);
+}
+
+static void ui_settings_reset_layout(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (ui->cfg.show_hidden) ui_hidden_apply(ui, false);
+    ui->cfg.icon_size = 88;
+    ui->cfg.density = ATX_DENSITY_NORMAL;
+    ui->cfg.sidebar_width = 214;
+    ui->cfg.view = ATX_VIEW_GRID;
+    if (ui->view) {
+        atx_file_view_set_icon_size(ATX_FILE_VIEW(ui->view),
+                                    ui->cfg.icon_size);
+        atx_file_view_set_density(ATX_FILE_VIEW(ui->view), ui->cfg.density);
+    }
+    ui_apply_appearance(ui);
+    ui_apply_default_view(ui);
+    ui_settings_sync_controls(ui);
+}
+
+static void ui_settings_response(GtkDialog *dlg, gint response, gpointer data) {
+    (void)response;
+    AtxUi *ui = data;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_config_save(&ui->cfg, &ui->dirs, &err) != 0) {
+        char msg[640];
+        snprintf(msg, sizeof msg, "Could not save settings: %s",
+                 err.message[0] ? err.message : "unknown error");
+        ui_show_message(ui, GTK_MESSAGE_WARNING, "ATEX", msg);
+    }
+    gtk_widget_destroy(GTK_WIDGET(dlg));
+}
+
+static void ui_settings_destroyed(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    AtxUi *ui = data;
+    ui->settings_dialog = NULL;
+    ui->settings_scale = NULL;
+    ui->settings_value = NULL;
+    ui->settings_theme_combo = NULL;
+    for (int i = 0; i < UI_COLOR_COUNT; i++) ui->settings_colors[i] = NULL;
+    ui->settings_density_combo = NULL;
+    ui->settings_sidebar_scale = NULL;
+    ui->settings_sidebar_value = NULL;
+    ui->settings_view_combo = NULL;
+    ui->settings_hidden_check = NULL;
+    ui->settings_transparency_scale = NULL;
+    ui->settings_transparency_value = NULL;
+    ui->settings_blur_check = NULL;
+    ui->settings_syncing = false;
+}
+
+static GtkWidget *ui_settings_page(GtkWidget *notebook, const char *title) {
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(scroll), page);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), scroll,
+                             gtk_label_new(title));
+    return page;
+}
+
+static void ui_settings_heading(GtkWidget *page, const char *text) {
+    GtkWidget *lbl = gtk_label_new(NULL);
+    char *markup = g_markup_printf_escaped("<b>%s</b>", text);
+    gtk_label_set_markup(GTK_LABEL(lbl), markup);
+    g_free(markup);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(page), lbl, FALSE, FALSE, 0);
+}
+
+static void ui_settings_row(GtkWidget *page, const char *label,
+                            GtkWidget *control) {
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *lbl = gtk_label_new(label);
+    gtk_label_set_width_chars(GTK_LABEL(lbl), 19);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(row), lbl, FALSE, FALSE, 0);
+    if (control) gtk_box_pack_start(GTK_BOX(row), control, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(page), row, FALSE, FALSE, 0);
+}
+
+static void ui_settings_open(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    AtxUi *ui = data;
+    if (ui->settings_dialog) {
+        gtk_window_present(GTK_WINDOW(ui->settings_dialog));
+        return;
+    }
+    GtkWidget *dlg = gtk_dialog_new_with_buttons(
+        "ATEX Settings", GTK_WINDOW(ui->window),
+        GTK_DIALOG_DESTROY_WITH_PARENT, "Close", GTK_RESPONSE_CLOSE, NULL);
+    ui_tag_dialog(dlg);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 600, 620);
+    gtk_window_set_modal(GTK_WINDOW(dlg), FALSE);
+    ui->settings_dialog = dlg;
+    ui->settings_syncing = true;
+
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    GtkWidget *notebook = gtk_notebook_new();
+    gtk_container_set_border_width(GTK_CONTAINER(notebook), 8);
+    gtk_box_pack_start(GTK_BOX(area), notebook, TRUE, TRUE, 0);
+
+    /* Theme tab */
+    GtkWidget *theme_page = ui_settings_page(notebook, "Theme");
+    const char *theme_ids[16];
+    const char *theme_labels[16];
+    int nthemes = 0;
+    theme_ids[nthemes] = "system";
+    theme_labels[nthemes++] = "System (GTK theme)";
+    for (size_t i = 0; i < atx_theme_count(); i++) {
+        const AtxThemePreset *p = atx_theme_at(i);
+        theme_ids[nthemes] = p->id;
+        theme_labels[nthemes++] = p->label;
+    }
+    theme_ids[nthemes] = "custom";
+    theme_labels[nthemes++] = "Custom";
+    ui->settings_theme_combo =
+        ui_combo_new(theme_ids, theme_labels, nthemes, ui->cfg.theme);
+    ui_settings_row(theme_page, "Theme preset", ui->settings_theme_combo);
+    ui_settings_heading(theme_page, "Colors");
+    GtkWidget *color_hint = gtk_label_new(
+        "Pick any color to start a custom palette. Every part of ATEX follows "
+        "these colors.");
+    gtk_label_set_line_wrap(GTK_LABEL(color_hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(color_hint), 46);
+    gtk_widget_set_halign(color_hint, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(color_hint),
+                                "dim-label");
+    gtk_box_pack_start(GTK_BOX(theme_page), color_hint, FALSE, FALSE, 0);
+    for (int i = 0; i < UI_COLOR_COUNT; i++) {
+        GtkWidget *btn = gtk_color_button_new();
+        gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(btn), FALSE);
+        gtk_widget_set_tooltip_text(btn, ui_color_labels[i]);
+        gtk_widget_set_halign(btn, GTK_ALIGN_START);
+        ui->settings_colors[i] = btn;
+        ui_settings_row(theme_page, ui_color_labels[i], btn);
+        g_signal_connect(btn, "color-set",
+                         G_CALLBACK(ui_settings_color_changed), ui);
+    }
+    ui_settings_heading(theme_page, "Header glass");
+    GtkWidget *glass_hint = gtk_label_new(
+        "Transparency and blur apply only to the title/tab bar, address/name "
+        "bar and command bar. Individual tabs and all other parts of the "
+        "window stay solid. Blur is provided by your compositor when it "
+        "supports the blur hint; otherwise transparency still works and the "
+        "bars stay solid without a compositor.");
+    gtk_label_set_line_wrap(GTK_LABEL(glass_hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(glass_hint), 46);
+    gtk_widget_set_halign(glass_hint, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(glass_hint),
+                                "dim-label");
+    gtk_box_pack_start(GTK_BOX(theme_page), glass_hint, FALSE, FALSE, 2);
+    GtkWidget *trans_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *trans_scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL, 0, 80, 5);
+    gtk_scale_set_value_pos(GTK_SCALE(trans_scale), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(trans_scale), ui->cfg.header_transparency);
+    gtk_widget_set_hexpand(trans_scale, TRUE);
+    GtkWidget *trans_val = gtk_label_new(NULL);
+    {
+        char vbuf[32];
+        snprintf(vbuf, sizeof vbuf, "%d%%", ui->cfg.header_transparency);
+        gtk_label_set_text(GTK_LABEL(trans_val), vbuf);
+    }
+    gtk_label_set_width_chars(GTK_LABEL(trans_val), 6);
+    gtk_widget_set_halign(trans_val, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(trans_row), trans_scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(trans_row), trans_val, FALSE, FALSE, 0);
+    ui_settings_row(theme_page, "Header transparency", trans_row);
+    ui->settings_transparency_scale = trans_scale;
+    ui->settings_transparency_value = trans_val;
+    GtkWidget *blur = gtk_check_button_new_with_label(
+        "Blur behind header bars (compositor)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(blur),
+                                 ui->cfg.header_blur);
+    gtk_widget_set_halign(blur, GTK_ALIGN_START);
+    ui_settings_row(theme_page, "Header blur", blur);
+    ui->settings_blur_check = blur;
+
+    GtkWidget *reset_theme = gtk_button_new_with_label("Reset to system theme");
+    gtk_widget_set_halign(reset_theme, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(theme_page), reset_theme, FALSE, FALSE, 4);
+    g_signal_connect(reset_theme, "clicked",
+                     G_CALLBACK(ui_settings_reset_theme), ui);
+
+    /* Layout tab */
+    GtkWidget *layout_page = ui_settings_page(notebook, "Layout");
+    ui_settings_heading(layout_page, "Spacing and views");
+    GtkWidget *size_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *size_scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL, 48, 128, 4);
+    gtk_scale_set_value_pos(GTK_SCALE(size_scale), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(size_scale), ui->cfg.icon_size);
+    gtk_widget_set_hexpand(size_scale, TRUE);
+    gtk_widget_set_tooltip_text(
+        size_scale, "Grid icon size for folders and files (Home uses fixed tiles)");
+    GtkWidget *size_val = gtk_label_new(NULL);
+    {
+        char vbuf[32];
+        snprintf(vbuf, sizeof vbuf, "%d px", ui->cfg.icon_size);
+        gtk_label_set_text(GTK_LABEL(size_val), vbuf);
+    }
+    gtk_label_set_width_chars(GTK_LABEL(size_val), 6);
+    gtk_widget_set_halign(size_val, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(size_row), size_scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(size_row), size_val, FALSE, FALSE, 0);
+    ui_settings_row(layout_page, "Icon size", size_row);
+    ui->settings_scale = size_scale;
+    ui->settings_value = size_val;
+
+    static const char *const density_ids[] = {"compact", "normal",
+                                              "comfortable"};
+    static const char *const density_labels[] = {"Compact", "Normal",
+                                                 "Comfortable"};
+    ui->settings_density_combo = ui_combo_new(
+        density_ids, density_labels, 3,
+        ui->cfg.density == ATX_DENSITY_COMPACT
+            ? "compact"
+            : (ui->cfg.density == ATX_DENSITY_COMFORTABLE ? "comfortable"
+                                                          : "normal"));
+    ui_settings_row(layout_page, "Row density", ui->settings_density_combo);
+
+    GtkWidget *sb_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *sb_scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL, 160, 400, 4);
+    gtk_scale_set_value_pos(GTK_SCALE(sb_scale), GTK_POS_RIGHT);
+    int sbw = ui->cfg.sidebar_width;
+    if (sbw < 160) sbw = 160;
+    if (sbw > 400) sbw = 400;
+    gtk_range_set_value(GTK_RANGE(sb_scale), sbw);
+    gtk_widget_set_hexpand(sb_scale, TRUE);
+    GtkWidget *sb_val = gtk_label_new(NULL);
+    {
+        char vbuf[32];
+        snprintf(vbuf, sizeof vbuf, "%d px", sbw);
+        gtk_label_set_text(GTK_LABEL(sb_val), vbuf);
+    }
+    gtk_label_set_width_chars(GTK_LABEL(sb_val), 6);
+    gtk_widget_set_halign(sb_val, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(sb_row), sb_scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(sb_row), sb_val, FALSE, FALSE, 0);
+    ui_settings_row(layout_page, "Sidebar width", sb_row);
+    ui->settings_sidebar_scale = sb_scale;
+    ui->settings_sidebar_value = sb_val;
+
+    static const char *const view_ids[] = {"details", "list", "grid"};
+    static const char *const view_labels[] = {"Details", "List", "Grid"};
+    ui->settings_view_combo = ui_combo_new(
+        view_ids, view_labels, 3,
+        ui->cfg.view == ATX_VIEW_DETAILS
+            ? "details"
+            : (ui->cfg.view == ATX_VIEW_LIST ? "list" : "grid"));
+    ui_settings_row(layout_page, "Default view", ui->settings_view_combo);
+
+    GtkWidget *hidden = gtk_check_button_new_with_label(
+        "Show hidden files in folders");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hidden),
+                                 ui->cfg.show_hidden);
+    gtk_widget_set_halign(hidden, GTK_ALIGN_START);
+    ui_settings_row(layout_page, "Hidden files", hidden);
+    ui->settings_hidden_check = hidden;
+
+    GtkWidget *reset_layout = gtk_button_new_with_label("Reset layout defaults");
+    gtk_widget_set_halign(reset_layout, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(layout_page), reset_layout, FALSE, FALSE, 4);
+    g_signal_connect(reset_layout, "clicked",
+                     G_CALLBACK(ui_settings_reset_layout), ui);
+
+    /* Folders tab */
+    GtkWidget *folder_page = ui_settings_page(notebook, "Folder icons");
+    ui_settings_heading(folder_page, "Dedicated folder icons");
+    GtkWidget *folder_text = gtk_label_new(
+        "Folders whose name matches one of these show a dedicated colourful "
+        "Adwaita icon anywhere they appear (matching ignores case):\n\n"
+        "Desktop  \xe2\x80\xa2  Documents  \xe2\x80\xa2  Downloads  \xe2\x80\xa2  Music\n"
+        "Pictures  \xe2\x80\xa2  Videos  \xe2\x80\xa2  Projects  \xe2\x80\xa2  Public\n"
+        "Templates  \xe2\x80\xa2  Home  \xe2\x80\xa2  Trash  \xe2\x80\xa2  Bookmarks\n\n"
+        "Common aliases also work: Document, Download, Picture, Photo(s), "
+        "Video, Movie(s), Project and Template. Other folders keep the "
+        "standard folder icon. Sidebar entries and the window title use the "
+        "matching symbolic icon, and the Cairo fallback glyph is used when an "
+        "icon is unavailable.");
+    gtk_label_set_line_wrap(GTK_LABEL(folder_text), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(folder_text), 52);
+    gtk_widget_set_halign(folder_text, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(folder_page), folder_text, FALSE, FALSE, 0);
+
+    g_signal_connect(size_scale, "value-changed",
+                     G_CALLBACK(ui_settings_size_changed), ui);
+    g_signal_connect(ui->settings_theme_combo, "changed",
+                     G_CALLBACK(ui_settings_theme_changed), ui);
+    g_signal_connect(ui->settings_density_combo, "changed",
+                     G_CALLBACK(ui_settings_density_changed), ui);
+    g_signal_connect(sb_scale, "value-changed",
+                     G_CALLBACK(ui_settings_sidebar_changed), ui);
+    g_signal_connect(ui->settings_view_combo, "changed",
+                     G_CALLBACK(ui_settings_view_changed), ui);
+    g_signal_connect(hidden, "toggled",
+                     G_CALLBACK(ui_settings_hidden_toggled), ui);
+    g_signal_connect(trans_scale, "value-changed",
+                     G_CALLBACK(ui_settings_transparency_changed), ui);
+    g_signal_connect(blur, "toggled",
+                     G_CALLBACK(ui_settings_blur_toggled), ui);
+    g_signal_connect(dlg, "response", G_CALLBACK(ui_settings_response), ui);
+    g_signal_connect(dlg, "destroy", G_CALLBACK(ui_settings_destroyed), ui);
+    ui_settings_sync_controls(ui);
+    ui->settings_syncing = false;
+    gtk_widget_show_all(dlg);
+}
+
+static void ui_more_edit_location(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_location_edit(NULL, data);
+}
+
+static void ui_more_refresh(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_reload(data);
+}
+
+static void ui_new_window(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return;
+    exe[n] = 0;
+    static char root[] = "/";
+    char *cur = ui->nav.current ? ui->nav.current : root;
+    gchar *args[3] = {exe, cur, NULL};
+    GError *gerr = NULL;
+    if (!g_spawn_async(NULL, args, NULL, G_SPAWN_DEFAULT, NULL, NULL,
+                       NULL, &gerr)) {
+        AtxError err;
+        atx_error_set(&err, ATX_ERR_IO, "%s",
+                      gerr ? gerr->message : "cannot open window");
+        ui_show_error(ui, &err);
+        if (gerr) g_error_free(gerr);
+    }
+}
+
+static void ui_more_new_window(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_new_window(NULL, data);
+}
+
+static void ui_more_about(GtkMenuItem *item, gpointer data) {
+    (void)item;
+    ui_show_message(data, GTK_MESSAGE_INFO, "ATEX",
+                    "ATEX — lightweight file manager.\n"
+                    "C99 core, Cairo file view, virtualized listing.");
+}
+
+static void ui_tab_close(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (ui->window) gtk_widget_destroy(ui->window);
+}
+
+static GtkCssProvider *g_css_provider = NULL;
+
+static bool ui_is_composited(const AtxUi *ui) {
+    GdkScreen *scr = (ui && ui->window) ? gtk_widget_get_screen(ui->window)
+                                        : gdk_screen_get_default();
+    if (!scr || !gdk_screen_is_composited(scr)) return false;
+    return gdk_screen_get_rgba_visual(scr) != NULL;
+}
+
+/* Ask a compositor to blur only the top chrome (title/tab bar, nav bar and
+ * command bar) via the widely supported _KDE_NET_WM_BLUR_BEHIND_REGION hint.
+ * Unsupported compositors simply ignore the property. */
+static void ui_update_blur_region(AtxUi *ui) {
+#ifdef GDK_WINDOWING_X11
+    if (!ui || !ui->window) return;
+    GdkWindow *gw = gtk_widget_get_window(ui->window);
+    if (!gw || !GDK_IS_X11_WINDOW(gw)) return;
+    Display *dpy = GDK_WINDOW_XDISPLAY(gw);
+    Window xid = GDK_WINDOW_XID(gw);
+    Atom atom = XInternAtom(dpy, "_KDE_NET_WM_BLUR_BEHIND_REGION", False);
+    if (!atom) return;
+    bool enable = ui->cfg.header_blur && ui->cfg.header_transparency > 0 &&
+                  ui_is_composited(ui);
+    if (!enable) {
+        if (ui->blur_region_set) {
+            XDeleteProperty(dpy, xid, atom);
+            XFlush(dpy);
+            ui->blur_region_set = false;
+        }
+        return;
+    }
+    GtkWidget *bars[3] = {ui->headerbar, ui->navrow, ui->cmdbar};
+    unsigned long rects[12];
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *w = bars[i];
+        if (!w || !gtk_widget_get_visible(w)) continue;
+        int width = gtk_widget_get_allocated_width(w);
+        int height = gtk_widget_get_allocated_height(w);
+        if (width <= 0 || height <= 0) continue;
+        int x = 0, y = 0;
+        if (!gtk_widget_translate_coordinates(w, ui->window, 0, 0, &x, &y))
+            continue;
+        if (x < 0) {
+            width += x;
+            x = 0;
+        }
+        if (y < 0) {
+            height += y;
+            y = 0;
+        }
+        if (width <= 0 || height <= 0) continue;
+        rects[n * 4 + 0] = (unsigned long)x;
+        rects[n * 4 + 1] = (unsigned long)y;
+        rects[n * 4 + 2] = (unsigned long)width;
+        rects[n * 4 + 3] = (unsigned long)height;
+        n++;
+    }
+    if (n <= 0) {
+        if (ui->blur_region_set) {
+            XDeleteProperty(dpy, xid, atom);
+            XFlush(dpy);
+            ui->blur_region_set = false;
+        }
+        return;
+    }
+    XChangeProperty(dpy, xid, atom, XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *)rects, n * 4);
+    XFlush(dpy);
+    ui->blur_region_set = true;
+#else
+    (void)ui;
+#endif
+}
+
+static void ui_pick_color(const char *value, const char *fallback,
+                          char out[ATX_COLOR_LEN]) {
+    char norm[ATX_COLOR_LEN];
+    if (atx_color_parse_hex(value, norm))
+        memcpy(out, norm, ATX_COLOR_LEN);
+    else if (atx_color_parse_hex(fallback, norm))
+        memcpy(out, norm, ATX_COLOR_LEN);
+    else
+        out[0] = '\0';
+}
+
+static void ui_reload_css(const AtxUi *ui) {
+    if (!g_css_provider) return;
+    const AtxConfig *cfg = ui ? &ui->cfg : NULL;
+    bool custom = cfg && cfg->theme[0] && strcmp(cfg->theme, "system") != 0;
+    int transp = cfg ? cfg->header_transparency : 0;
+    if (transp < 0) transp = 0;
+    if (transp > 80) transp = 80;
+    bool glass = ui_is_composited(ui) && transp > 0;
+    char bar_bg[96];
+    if (glass) {
+        double alpha = (double)(100 - transp) / 100.0;
+        snprintf(bar_bg, sizeof bar_bg, "alpha(@atex_header_color, %.3f)",
+                 alpha);
+    } else {
+        snprintf(bar_bg, sizeof bar_bg, "%s", "@atex_header_color");
+    }
+    GString *css = g_string_new(NULL);
+    if (custom) {
+        const AtxThemePreset *fb = atx_theme_find("light");
+        const char *fb_bg = fb ? fb->bg : "#eef1f5";
+        const char *fb_surface = fb ? fb->surface : "#ffffff";
+        const char *fb_sidebar = fb ? fb->sidebar : "#e2e7ee";
+        const char *fb_header = fb ? fb->header : "#e6eaf0";
+        const char *fb_text = fb ? fb->text : "#1b2230";
+        const char *fb_accent = fb ? fb->accent : "#2563eb";
+        const char *fb_sel = fb ? fb->selection_text : "#ffffff";
+        const char *fb_border = fb ? fb->border : "#c4ccd8";
+        char bg[ATX_COLOR_LEN], surface[ATX_COLOR_LEN];
+        char sidebar[ATX_COLOR_LEN], header[ATX_COLOR_LEN];
+        char text[ATX_COLOR_LEN], accent[ATX_COLOR_LEN];
+        char sel[ATX_COLOR_LEN], border[ATX_COLOR_LEN];
+        ui_pick_color(cfg->color_bg, fb_bg, bg);
+        ui_pick_color(cfg->color_surface, fb_surface, surface);
+        ui_pick_color(cfg->color_sidebar, fb_sidebar, sidebar);
+        ui_pick_color(cfg->color_header, fb_header, header);
+        ui_pick_color(cfg->color_text, fb_text, text);
+        ui_pick_color(cfg->color_accent, fb_accent, accent);
+        ui_pick_color(cfg->color_selection_text, fb_sel, sel);
+        ui_pick_color(cfg->color_border, fb_border, border);
+        g_string_append_printf(
+            css,
+            "@define-color atex_bg_color %s;\n"
+            "@define-color atex_surface_color %s;\n"
+            "@define-color atex_sidebar_color %s;\n"
+            "@define-color atex_header_color %s;\n"
+            "@define-color atex_text_color %s;\n"
+            "@define-color atex_accent_color %s;\n"
+            "@define-color atex_selection_text_color %s;\n"
+            "@define-color atex_border_color %s;\n"
+            "@define-color theme_bg_color %s;\n"
+            "@define-color theme_base_color %s;\n"
+            "@define-color theme_fg_color %s;\n"
+            "@define-color theme_text_color %s;\n"
+            "@define-color theme_selected_bg_color %s;\n"
+            "@define-color theme_selected_fg_color %s;\n"
+            "@define-color theme_unfocused_bg_color %s;\n"
+            "@define-color theme_unfocused_base_color %s;\n"
+            "@define-color theme_unfocused_fg_color %s;\n"
+            "@define-color theme_unfocused_text_color %s;\n"
+            "@define-color theme_unfocused_selected_bg_color %s;\n"
+            "@define-color theme_unfocused_selected_fg_color %s;\n"
+            "@define-color borders %s;\n",
+            bg, surface, sidebar, header, text, accent, sel, border, bg,
+            surface, text, text, accent, sel, bg, surface, text, text, accent,
+            sel, border);
+    } else {
+        g_string_append(
+            css,
+            "@define-color atex_bg_color @theme_bg_color;\n"
+            "@define-color atex_surface_color @theme_base_color;\n"
+            "@define-color atex_sidebar_color @theme_bg_color;\n"
+            "@define-color atex_header_color @theme_bg_color;\n"
+            "@define-color atex_text_color @theme_fg_color;\n"
+            "@define-color atex_accent_color @theme_selected_bg_color;\n"
+            "@define-color atex_selection_text_color @theme_selected_fg_color;\n"
+            "@define-color atex_border_color @borders;\n");
+    }
+    g_string_append_printf(
+        css,
+        ".atex-window { background-color: %s; color: @atex_text_color; }\n"
+        "headerbar.atex-header { min-height: 36px; padding: 4px 8px 0 8px; background-color: %s; background-image: none; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        ".atex-tab { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); border-bottom: none; border-radius: 8px 8px 0 0; padding: 3px 6px; }\n"
+        ".atex-tab button { padding: 2px 6px; min-height: 20px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
+        ".atex-tab button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
+        ".atex-tab-close { padding: 2px 4px; min-width: 16px; min-height: 16px; }\n"
+        ".atex-navrow { padding: 6px 8px 4px 8px; background-color: %s; color: @atex_text_color; }\n"
+        ".atex-navrow button { padding: 4px; min-width: 22px; min-height: 22px; background-image: none; background-color: transparent; color: @atex_text_color; border: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
+        ".atex-navrow button:hover { background-color: alpha(@atex_accent_color, 0.24); border-radius: 6px; }\n"
+        ".atex-addr { background: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); border-radius: 8px; padding: 0 4px; min-height: 30px; }\n"
+        ".atex-addr scrolledwindow, .atex-addr viewport { background: transparent; border: none; }\n"
+        ".atex-addr scrolledwindow button, .atex-addr button { padding: 2px 6px; min-height: 22px; background: transparent; border: none; box-shadow: none; color: @atex_text_color; }\n"
+        ".atex-addr button:hover { background: alpha(@atex_text_color, 0.10); border-radius: 5px; }\n"
+        ".atex-cmdbar { padding: 4px 8px 6px 8px; background-color: %s; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        ".atex-cmdbar button, .atex-cmdbar menubutton > button { padding: 4px 8px; min-height: 22px; border-radius: 6px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
+        ".atex-cmdbar button label, .atex-cmdbar menubutton > button label { color: @atex_text_color; }\n"
+        ".atex-cmdbar button:hover, .atex-cmdbar menubutton > button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
+        ".atex-cmdbar button:checked, .atex-cmdbar button:active, .atex-cmdbar menubutton > button:checked, .atex-cmdbar menubutton > button:active { background-color: alpha(@atex_accent_color, 0.38); color: @atex_text_color; }\n"
+        ".atex-cmdbar button:disabled, .atex-cmdbar menubutton > button:disabled { color: alpha(@atex_text_color, 0.45); background-color: alpha(@atex_surface_color, 0.55); border-color: alpha(@atex_border_color, 0.45); }\n"
+        ".atex-cmdbar button:disabled label { color: alpha(@atex_text_color, 0.45); }\n"
+        ".atex-cmdbar menubutton arrow { color: @atex_text_color; }\n"
+        ".atex-cmdbar separator { background-color: alpha(@atex_border_color, 0.6); }\n"
+        ".atex-sidebar-scroll, .atex-sidebar-scroll viewport { background-color: @atex_sidebar_color; }\n"
+        ".atex-sidebar { background: @atex_sidebar_color; color: @atex_text_color; padding: 4px 0; }\n"
+        ".atex-sidebar row { padding: 0; margin: 0 6px; border-radius: 6px; }\n"
+        ".atex-sidebar row:selected { background: alpha(@atex_accent_color, 0.22); color: @atex_text_color; }\n"
+        ".atex-sidebar row:selected label { color: @atex_text_color; }\n"
+        ".atex-sidebar scrolledwindow, .atex-sidebar viewport { background: transparent; }\n"
+        ".atex-side-head { font-weight: bold; }\n"
+        ".atex-sidebar row.drop-above { box-shadow: inset 0 2px 0 0 @atex_accent_color; }\n"
+        ".atex-sidebar row.drop-below { box-shadow: inset 0 -2px 0 0 @atex_accent_color; }\n"
+        ".atex-sidebar row.drop-into { background: alpha(@atex_accent_color, 0.18); }\n"
+        ".atex-window paned > separator { background-color: @atex_border_color; }\n"
+        ".atex-status { padding: 3px 10px; background-color: @atex_header_color; color: @atex_text_color; border-top: 1px solid alpha(@atex_border_color, 0.55); }\n"
+        ".atex-search { min-width: 200px; background-image: none; background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.90); box-shadow: none; }\n"
+        ".atex-search image { color: alpha(@atex_text_color, 0.75); }\n"
+        ".atex-search placeholder, .atex-search entry placeholder { color: alpha(@atex_text_color, 0.55); }\n"
+        ".atex-dialog { background-color: @atex_bg_color; color: @atex_text_color; }\n"
+        ".atex-dialog label { color: @atex_text_color; }\n"
+        ".atex-dialog .dim-label { color: alpha(@atex_text_color, 0.68); }\n"
+        ".atex-dialog notebook { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 8px; }\n"
+        ".atex-dialog notebook > header { background-color: @atex_header_color; border-bottom: 1px solid alpha(@atex_border_color, 0.6); }\n"
+        ".atex-dialog notebook tab { background-color: transparent; color: @atex_text_color; border: none; box-shadow: none; padding: 6px 12px; }\n"
+        ".atex-dialog notebook tab:checked { box-shadow: inset 0 -2px 0 0 @atex_accent_color; color: @atex_text_color; }\n"
+        ".atex-dialog notebook stack, .atex-dialog scrolledwindow, .atex-dialog viewport { background-color: @atex_surface_color; color: @atex_text_color; }\n"
+        ".atex-dialog treeview.view { background-color: @atex_surface_color; color: @atex_text_color; }\n"
+        ".atex-dialog treeview.view:selected { background-color: @atex_accent_color; color: @atex_selection_text_color; }\n"
+        ".atex-dialog entry { background-color: @atex_surface_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; }\n"
+        ".atex-dialog button { background-image: none; background-color: @atex_header_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.9); box-shadow: none; text-shadow: none; }\n"
+        ".atex-dialog button:hover { background-color: alpha(@atex_accent_color, 0.28); }\n"
+        ".atex-dialog button:checked { background-color: alpha(@atex_accent_color, 0.35); }\n"
+        ".atex-dialog colorbutton button { padding: 2px; }\n",
+        glass ? "transparent" : "@atex_bg_color", bar_bg, bar_bg, bar_bg);
+    if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
+        g_string_append(
+            css,
+            ".atex-navrow { padding: 3px 8px 2px 8px; }\n"
+            ".atex-cmdbar { padding: 2px 8px 3px 8px; }\n"
+            ".atex-status { padding: 1px 10px; }\n"
+            ".atex-sidebar row { min-height: 22px; }\n");
+    } else if (cfg && cfg->density == ATX_DENSITY_COMFORTABLE) {
+        g_string_append(
+            css,
+            ".atex-navrow { padding: 8px 8px 7px 8px; }\n"
+            ".atex-cmdbar { padding: 8px 8px 9px 8px; }\n"
+            ".atex-status { padding: 5px 10px; }\n"
+            ".atex-sidebar row { min-height: 32px; }\n");
+    }
+    GError *err = NULL;
+    if (!gtk_css_provider_load_from_data(g_css_provider, css->str, -1, &err)) {
+        if (err) {
+            g_warning("ATEX theme CSS: %s", err->message);
+            g_error_free(err);
+        }
+    }
+    g_string_free(css, TRUE);
+}
+
+static void ui_install_css(const AtxUi *ui) {
+    if (!g_css_provider) {
+        g_css_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(
+            gdk_screen_get_default(), GTK_STYLE_PROVIDER(g_css_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    ui_reload_css(ui);
+}
+
+static void ui_apply_sidebar_width(AtxUi *ui) {
+    if (!ui) return;
+    int w = ui->cfg.sidebar_width;
+    if (w < 160) w = 160;
+    if (w > 400) w = 400;
+    if (ui->sidebar_scroll) gtk_widget_set_size_request(ui->sidebar_scroll, w, -1);
+    if (ui->sidebar)
+        gtk_widget_set_size_request(ui->sidebar, w > 124 ? w - 4 : 120, -1);
+    if (ui->paned) gtk_paned_set_position(GTK_PANED(ui->paned), w);
+}
+
+static void ui_apply_appearance(AtxUi *ui) {
+    if (!ui) return;
+    ui_reload_css(ui);
+    ui_update_blur_region(ui);
+    if (ui->view) {
+        atx_file_view_set_density(ATX_FILE_VIEW(ui->view), ui->cfg.density);
+        atx_file_view_refresh(ATX_FILE_VIEW(ui->view));
+    }
+    ui_apply_sidebar_width(ui);
+}
+
+static GtkWidget *ui_build_tabbar(AtxUi *ui) {
+    GtkWidget *bar = gtk_header_bar_new();
+    ui->headerbar = bar;
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(bar), TRUE);
+    gtk_header_bar_set_title(GTK_HEADER_BAR(bar), "");
+    gtk_style_context_add_class(gtk_widget_get_style_context(bar),
+                                "atex-header");
+
+    GtkWidget *tab = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_style_context_add_class(gtk_widget_get_style_context(tab), "atex-tab");
+    ui->tab_btn = gtk_button_new();
+    gtk_button_set_relief(GTK_BUTTON(ui->tab_btn), GTK_RELIEF_NONE);
+    GtkWidget *tb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    ui->tab_icon = gtk_image_new_from_icon_name("user-home-symbolic",
+                                                GTK_ICON_SIZE_MENU);
+    ui->tab_label = gtk_label_new("Home");
+    gtk_box_pack_start(GTK_BOX(tb), ui->tab_icon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tb), ui->tab_label, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(ui->tab_btn), tb);
+    gtk_widget_set_tooltip_text(ui->tab_btn, "Edit location (Ctrl+L)");
+    g_signal_connect(ui->tab_btn, "clicked", G_CALLBACK(ui_location_edit), ui);
+    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic",
+                                                     GTK_ICON_SIZE_MENU);
+    gtk_button_set_relief(GTK_BUTTON(close), GTK_RELIEF_NONE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(close),
+                                "atex-tab-close");
+    gtk_widget_set_tooltip_text(close, "Close window");
+    g_signal_connect(close, "clicked", G_CALLBACK(ui_tab_close), ui);
+    gtk_box_pack_start(GTK_BOX(tab), ui->tab_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tab), close, FALSE, FALSE, 0);
+
+    ui->add_btn = gtk_button_new_from_icon_name("list-add-symbolic",
+                                                GTK_ICON_SIZE_MENU);
+    gtk_button_set_relief(GTK_BUTTON(ui->add_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(ui->add_btn, "New window");
+    g_signal_connect(ui->add_btn, "clicked", G_CALLBACK(ui_new_window), ui);
+
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(bar), tab);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(bar), ui->add_btn);
+    return bar;
+}
+
+static gboolean ui_window_size_allocate(GtkWidget *widget,
+                                        GdkRectangle *allocation, gpointer data) {
+    (void)widget;
+    (void)allocation;
+    ui_update_blur_region(data);
+    return FALSE;
+}
+
+static void ui_build_window(AtxUi *ui) {
+    ui_install_css(ui);
+    ui->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->window),
+                                "atex-window");
+    {
+        GdkScreen *scr = gtk_widget_get_screen(ui->window);
+        if (scr && gdk_screen_is_composited(scr)) {
+            GdkVisual *visual = gdk_screen_get_rgba_visual(scr);
+            if (visual) {
+                gtk_widget_set_visual(ui->window, visual);
+                gtk_widget_set_app_paintable(ui->window, TRUE);
+            }
+        }
+    }
+    gtk_window_set_default_size(GTK_WINDOW(ui->window), 1160, 740);
+    gtk_window_set_title(GTK_WINDOW(ui->window), "ATEX");
+    g_signal_connect(ui->window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(ui->window, "key-press-event", G_CALLBACK(ui_key_press), ui);
+    g_signal_connect(ui->window, "focus-in-event",
+                     G_CALLBACK(ui_window_focus_in), ui);
+    gtk_window_set_titlebar(GTK_WINDOW(ui->window), ui_build_tabbar(ui));
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(ui->window), vbox);
+
+    /* Row 2: navigation arrows + breadcrumb address bar + search */
+    GtkWidget *nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    ui->navrow = nav;
+    gtk_container_set_border_width(GTK_CONTAINER(nav), 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(nav),
+                                "atex-navrow");
+    ui->back_btn = ui_icon_button("go-previous-symbolic", "<", "Back (Alt+Left)");
+    ui->fwd_btn = ui_icon_button("go-next-symbolic", ">", "Forward (Alt+Right)");
+    ui->up_btn = ui_icon_button("go-up-symbolic", "^", "Up (Alt+Up)");
+    ui->refresh_btn = ui_icon_button("view-refresh-symbolic", "R", "Refresh (F5)");
+    g_signal_connect(ui->back_btn, "clicked", G_CALLBACK(ui_nav_back), ui);
+    g_signal_connect(ui->fwd_btn, "clicked", G_CALLBACK(ui_nav_forward), ui);
+    g_signal_connect(ui->up_btn, "clicked", G_CALLBACK(ui_nav_up), ui);
+    g_signal_connect(ui->refresh_btn, "clicked", G_CALLBACK(ui_refresh), ui);
+    gtk_box_pack_start(GTK_BOX(nav), ui->back_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), ui->fwd_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), ui->up_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), ui->refresh_btn, FALSE, FALSE, 0);
+
+    GtkWidget *addr_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_hexpand(addr_box, TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(addr_box),
+                                "atex-addr");
+    GtkWidget *addr_overlay = gtk_overlay_new();
+    gtk_widget_set_hexpand(addr_overlay, TRUE);
+    ui->crumb_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(ui->crumb_scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    gtk_widget_set_size_request(ui->crumb_scroll, -1, 30);
+    ui->crumb_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(ui->crumb_box), 2);
+    gtk_container_add(GTK_CONTAINER(ui->crumb_scroll), ui->crumb_box);
+    gtk_container_add(GTK_CONTAINER(addr_overlay), ui->crumb_scroll);
+    ui->loc_entry = gtk_entry_new();
+    gtk_widget_set_no_show_all(ui->loc_entry, TRUE);
+    gtk_widget_set_visible(ui->loc_entry, FALSE);
+    gtk_widget_set_hexpand(ui->loc_entry, TRUE);
+    g_signal_connect(ui->loc_entry, "activate",
+                     G_CALLBACK(ui_location_submit), ui);
+    g_signal_connect(ui->loc_entry, "key-press-event",
+                     G_CALLBACK(ui_location_key), ui);
+    g_signal_connect(ui->loc_entry, "changed",
+                     G_CALLBACK(ui_location_changed), ui);
+    gtk_overlay_add_overlay(GTK_OVERLAY(addr_overlay), ui->loc_entry);
+    ui_loc_build_suggest(ui);
+    gtk_box_pack_start(GTK_BOX(addr_box), addr_overlay, TRUE, TRUE, 0);
+    gtk_widget_add_events(ui->crumb_scroll, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(ui->crumb_scroll, "button-press-event",
+                     G_CALLBACK(ui_addr_bar_press), ui);
+    gtk_widget_add_events(ui->crumb_box, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(ui->crumb_box, "button-press-event",
+                     G_CALLBACK(ui_addr_bar_press), ui);
+    gtk_widget_add_events(addr_box, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(addr_box, "button-press-event",
+                     G_CALLBACK(ui_addr_bar_press), ui);
+    ui->loc_button = ui_icon_button("document-edit-symbolic", "/",
+                                    "Edit location (Ctrl+L)");
+    g_signal_connect(ui->loc_button, "clicked", G_CALLBACK(ui_location_edit), ui);
+    gtk_box_pack_start(GTK_BOX(addr_box), ui->loc_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), addr_box, TRUE, TRUE, 4);
+
+    ui->search_entry = gtk_search_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->search_entry), "Search Home");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->search_entry),
+                                "atex-search");
+    gtk_widget_set_size_request(ui->search_entry, 220, -1);
+    gtk_widget_set_tooltip_text(ui->search_entry,
+                                "Filter names in the current folder (Ctrl+F)");
+    g_signal_connect(ui->search_entry, "changed",
+                     G_CALLBACK(ui_filter_changed), ui);
+    gtk_box_pack_start(GTK_BOX(nav), ui->search_entry, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(vbox), nav, FALSE, FALSE, 0);
+
+    /* Row 3: command bar */
+    GtkWidget *cmd = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    ui->cmdbar = cmd;
+    gtk_container_set_border_width(GTK_CONTAINER(cmd), 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(cmd),
+                                "atex-cmdbar");
+
+    GtkWidget *new_menu = gtk_menu_new();
+    ui_menu_add(new_menu, "New folder", G_CALLBACK(ui_new_folder), ui);
+    ui_menu_add(new_menu, "New file", G_CALLBACK(ui_new_file), ui);
+    gtk_widget_show_all(new_menu);
+    ui->new_btn = ui_menu_button("list-add-symbolic", "New", new_menu);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->new_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), gtk_separator_new(GTK_ORIENTATION_VERTICAL),
+                       FALSE, FALSE, 2);
+
+    ui->cut_btn = ui_icon_button("edit-cut-symbolic", "Cut", "Cut (Ctrl+X)");
+    ui->copy_btn = ui_icon_button("edit-copy-symbolic", "Copy", "Copy (Ctrl+C)");
+    ui->paste_btn = ui_icon_button("edit-paste-symbolic", "Paste", "Paste (Ctrl+V)");
+    ui->rename_btn = ui_icon_button("document-edit-symbolic", "Rename",
+                                    "Rename (F2)");
+    ui->delete_btn = ui_icon_button("user-trash-symbolic", "Delete",
+                                    "Move to Trash (Delete); Shift+Delete to delete permanently");
+    g_signal_connect(ui->cut_btn, "clicked", G_CALLBACK(ui_cut_clicked), ui);
+    g_signal_connect(ui->copy_btn, "clicked", G_CALLBACK(ui_copy_clicked), ui);
+    g_signal_connect(ui->paste_btn, "clicked", G_CALLBACK(ui_paste), ui);
+    g_signal_connect(ui->rename_btn, "clicked", G_CALLBACK(ui_rename_selected), ui);
+    g_signal_connect(ui->delete_btn, "clicked", G_CALLBACK(ui_delete_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->cut_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->copy_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->paste_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->rename_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->delete_btn, FALSE, FALSE, 0);
+
+    GtkWidget *extract_menu = gtk_menu_new();
+    static const char *const extract_labels[3] = {
+        "Extract Here", "Extract to Folder", "Extract to\xe2\x80\xa6"
+    };
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *it = gtk_menu_item_new_with_label(extract_labels[i]);
+        g_object_set_data(G_OBJECT(it), "atx-extract", GINT_TO_POINTER(i));
+        g_signal_connect(it, "activate", G_CALLBACK(ui_toolbar_extract), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(extract_menu), it);
+    }
+    gtk_widget_show_all(extract_menu);
+    ui->extract_btn = ui_menu_button("archive-extract-symbolic", "Extract",
+                                     extract_menu);
+    gtk_widget_set_tooltip_text(ui->extract_btn,
+                                "Extract the selected archive");
+    gtk_widget_set_sensitive(ui->extract_btn, FALSE);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->extract_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cmd), gtk_separator_new(GTK_ORIENTATION_VERTICAL),
+                       FALSE, FALSE, 2);
+
+    GtkWidget *sort_menu = gtk_menu_new();
+    static const struct {
+        const char *label;
+        int key;
+    } sort_items[4] = {
+        {"Name", ATX_SORT_NAME},
+        {"Date modified", ATX_SORT_MODIFIED},
+        {"Type", ATX_SORT_TYPE},
+        {"Size", ATX_SORT_SIZE},
+    };
+    for (int i = 0; i < 4; i++) {
+        GtkWidget *it = gtk_menu_item_new_with_label(sort_items[i].label);
+        g_object_set_data(G_OBJECT(it), "atx-key",
+                          GINT_TO_POINTER(sort_items[i].key));
+        g_signal_connect(it, "activate", G_CALLBACK(ui_sort_item), ui);
+        gtk_menu_shell_append(GTK_MENU_SHELL(sort_menu), it);
+    }
+    gtk_widget_show_all(sort_menu);
+    ui->sort_btn = ui_menu_button("view-sort-ascending-symbolic", "Sort",
+                                  sort_menu);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->sort_btn, FALSE, FALSE, 0);
+
+    GtkWidget *view_menu = gtk_menu_new();
+    GSList *group = NULL;
+    static const char *vlabels[3] = {"Details", "List", "Grid"};
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *it = gtk_radio_menu_item_new_with_label(group, vlabels[i]);
+        group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(it));
+        g_object_set_data(G_OBJECT(it), "atx-mode", GINT_TO_POINTER(i));
+        gtk_menu_shell_append(GTK_MENU_SHELL(view_menu), it);
+        ui->view_btns[i] = it;
+    }
+    gtk_check_menu_item_set_active(
+        GTK_CHECK_MENU_ITEM(ui->view_btns[(int)ui->cfg.view]), TRUE);
+    for (int i = 0; i < 3; i++)
+        g_signal_connect(ui->view_btns[i], "toggled",
+                         G_CALLBACK(ui_view_menu_toggled), ui);
+    gtk_widget_show_all(view_menu);
+    ui->view_btn = ui_menu_button("view-grid-symbolic", "View", view_menu);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->view_btn, FALSE, FALSE, 0);
+
+    GtkWidget *filter_menu = gtk_menu_new();
+    ui->hidden_item = gtk_check_menu_item_new_with_label("Show hidden files");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->hidden_item),
+                                   ui->cfg.show_hidden);
+    g_signal_connect(ui->hidden_item, "toggled",
+                     G_CALLBACK(ui_hidden_menu_toggled), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(filter_menu), ui->hidden_item);
+    ui_menu_sep(filter_menu);
+    ui_menu_add(filter_menu, "Clear filter", G_CALLBACK(ui_filter_clear_item),
+                ui);
+    gtk_widget_show_all(filter_menu);
+    ui->filter_btn = ui_menu_button("view-filter-symbolic", "Filter",
+                                    filter_menu);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->filter_btn, FALSE, FALSE, 0);
+
+    ui->hidden_btn = gtk_toggle_button_new();
+    {
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        GtkIconTheme *theme = gtk_icon_theme_get_default();
+        if (theme &&
+            gtk_icon_theme_has_icon(theme, "view-reveal-symbolic"))
+            gtk_box_pack_start(GTK_BOX(hb),
+                               gtk_image_new_from_icon_name(
+                                   "view-reveal-symbolic", GTK_ICON_SIZE_MENU),
+                               FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(hb), gtk_label_new("Hidden"), FALSE, FALSE,
+                           0);
+        gtk_widget_show_all(hb);
+        gtk_container_add(GTK_CONTAINER(ui->hidden_btn), hb);
+    }
+    gtk_button_set_relief(GTK_BUTTON(ui->hidden_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(ui->hidden_btn, "Show hidden files");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->hidden_btn),
+                                 ui->cfg.show_hidden);
+    g_signal_connect(ui->hidden_btn, "toggled",
+                     G_CALLBACK(ui_hidden_btn_toggled), ui);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->hidden_btn, FALSE, FALSE, 0);
+
+    GtkWidget *more_menu = gtk_menu_new();
+    ui_menu_add(more_menu, "Edit location", G_CALLBACK(ui_more_edit_location),
+                ui);
+    ui_menu_add(more_menu, "Refresh", G_CALLBACK(ui_more_refresh), ui);
+    ui_menu_add(more_menu, "Reset Sidebar", G_CALLBACK(ui_more_reset_sidebar),
+                ui);
+    ui_menu_add(more_menu, "New window", G_CALLBACK(ui_more_new_window), ui);
+    ui_menu_add(more_menu, "Settings", G_CALLBACK(ui_settings_open), ui);
+    ui_menu_sep(more_menu);
+    ui_menu_add(more_menu, "About ATEX", G_CALLBACK(ui_more_about), ui);
+    gtk_widget_show_all(more_menu);
+    ui->more_btn = ui_menu_button("view-more-symbolic", NULL, more_menu);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->more_btn, FALSE, FALSE, 0);
+
+    ui->details_btn = gtk_button_new();
+    {
+        GtkWidget *db = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+        GtkIconTheme *theme = gtk_icon_theme_get_default();
+        if (theme &&
+            gtk_icon_theme_has_icon(theme, "view-list-symbolic")) {
+            gtk_box_pack_start(GTK_BOX(db),
+                               gtk_image_new_from_icon_name(
+                                   "view-list-symbolic", GTK_ICON_SIZE_MENU),
+                               FALSE, FALSE, 0);
+        }
+        gtk_box_pack_start(GTK_BOX(db), gtk_label_new("Details"), FALSE,
+                           FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(ui->details_btn), db);
+    }
+    gtk_button_set_relief(GTK_BUTTON(ui->details_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(ui->details_btn, "Details view");
+    g_signal_connect(ui->details_btn, "clicked", G_CALLBACK(ui_details_clicked),
+                     ui);
+    gtk_box_pack_end(GTK_BOX(cmd), ui->details_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), cmd, FALSE, FALSE, 0);
+
+    /* Main paned: sidebar + file view */
+    GtkWidget *paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_vexpand(paned, TRUE);
+    ui_build_sidebar(ui);
+    GtkWidget *sidebar_scroll = g_object_get_data(G_OBJECT(ui->sidebar), "atx-scroll");
+    gtk_paned_pack1(GTK_PANED(paned), sidebar_scroll, FALSE, FALSE);
+
+    ui->view = atx_file_view_new();
+    atx_file_view_set_descriptions(ATX_FILE_VIEW(ui->view), &ui->desc);
+    atx_file_view_set_pins(ATX_FILE_VIEW(ui->view), &ui->pins);
+    atx_file_view_set_favorites(ATX_FILE_VIEW(ui->view), &ui->fav);
+    atx_file_view_set_recent(ATX_FILE_VIEW(ui->view), &ui->recent);
+    atx_file_view_set_home_dir(ATX_FILE_VIEW(ui->view), ui->dirs.home);
+    g_signal_connect(ui->view, "activate", G_CALLBACK(ui_on_activate), ui);
+    g_signal_connect(ui->view, "extra-context-menu",
+                     G_CALLBACK(ui_on_extra_context_menu), ui);
+    g_signal_connect(ui->view, "pin-clicked", G_CALLBACK(ui_on_pin_clicked),
+                     ui);
+    g_signal_connect(ui->view, "selection-changed",
+                     G_CALLBACK(ui_on_selection_changed), ui);
+    g_signal_connect(ui->view, "sort-changed", G_CALLBACK(ui_on_sort_changed), ui);
+    g_signal_connect(ui->view, "context-menu", G_CALLBACK(ui_on_context_menu), ui);
+    g_signal_connect(ui->view, "rename-committed",
+                     G_CALLBACK(ui_on_rename_committed), ui);
+    gtk_paned_pack2(GTK_PANED(paned), ui->view, TRUE, FALSE);
+    gtk_paned_set_position(GTK_PANED(paned), 214);
+    ui->paned = paned;
+    ui_apply_sidebar_width(ui);
+    gtk_box_pack_start(GTK_BOX(vbox), paned, TRUE, TRUE, 0);
+
+    /* Status bar */
+    GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(status), 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(status),
+                                "atex-status");
+    ui->status_left = gtk_label_new("Ready");
+    gtk_widget_set_halign(ui->status_left, GTK_ALIGN_START);
+    ui->status_right = gtk_label_new("");
+    gtk_widget_set_halign(ui->status_right, GTK_ALIGN_END);
+    gtk_widget_set_hexpand(ui->status_right, TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(ui->status_right), PANGO_ELLIPSIZE_END);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->status_right),
+                                "dim-label");
+    gtk_box_pack_start(GTK_BOX(status), ui->status_left, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(status), ui->status_right, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(vbox), status, FALSE, FALSE, 0);
+
+    atx_file_view_set_icon_size(ATX_FILE_VIEW(ui->view), ui->cfg.icon_size);
+    atx_file_view_set_density(ATX_FILE_VIEW(ui->view), ui->cfg.density);
+    atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view), ui->cfg.view);
+    atx_file_view_set_sort(ATX_FILE_VIEW(ui->view), ui->cfg.sort_key,
+                           ui->cfg.sort_descending);
+    g_signal_connect(ui->window, "size-allocate",
+                     G_CALLBACK(ui_window_size_allocate), ui);
+    gtk_widget_show_all(ui->window);
+    gtk_widget_set_visible(ui->loc_entry, FALSE);
+    ui_update_blur_region(ui);
+}
+
+
+static void ui_cleanup(AtxUi *ui) {
+    if (!ui || ui->destroying) return;
+    ui->destroying = true;
+    ui_watch_stop(ui);
+    ui_clear_clipboard(ui);
+    g_clear_pointer(&ui->ctx_target, g_free);
+    atx_pin_free(&ui->pins);
+    atx_fav_free(&ui->fav);
+    atx_recent_free(&ui->recent);
+    atx_sidebar_free(&ui->sb_layout);
+    atx_desc_free(&ui->desc);
+    atx_places_free(&ui->places);
+    atx_nav_free(&ui->nav);
+    atx_dirs_free(&ui->dirs);
+    g_free(ui);
+}
+
+int atx_ui_run(int argc, char **argv, const char *start_path) {
+    gtk_init(&argc, &argv);
+    gtk_window_set_default_icon_name("atex");
+    AtxUi *ui = g_new0(AtxUi, 1);
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_dirs_init(&ui->dirs, &err) != 0) {
+        ui_show_message(NULL, GTK_MESSAGE_ERROR, "ATEX",
+                        err.message[0] ? err.message : "Cannot resolve home directory");
+        g_free(ui);
+        return 1;
+    }
+    atx_error_clear(&err);
+    if (atx_config_load(&ui->cfg, &ui->dirs, &err) != 0) {
+        atx_config_init(&ui->cfg);
+        atx_error_clear(&err);
+    }
+    atx_desc_init(&ui->desc);
+    if (atx_desc_load(&ui->desc, &ui->dirs, &err) != 0) {
+        atx_desc_free(&ui->desc);
+        atx_desc_init(&ui->desc);
+        atx_error_clear(&err);
+    }
+    atx_pin_init(&ui->pins);
+    if (atx_pin_load(&ui->pins, &ui->dirs, &err) != 0) {
+        atx_pin_free(&ui->pins);
+        atx_pin_init(&ui->pins);
+        atx_error_clear(&err);
+    }
+    atx_fav_init(&ui->fav);
+    if (atx_fav_load(&ui->fav, &ui->dirs, &err) != 0) {
+        atx_fav_free(&ui->fav);
+        atx_fav_init(&ui->fav);
+        atx_error_clear(&err);
+    }
+    atx_recent_init(&ui->recent);
+    if (atx_recent_load(&ui->recent, &ui->dirs, &err) != 0) {
+        atx_recent_free(&ui->recent);
+        atx_recent_init(&ui->recent);
+        atx_error_clear(&err);
+    }
+    atx_sidebar_init(&ui->sb_layout);
+    if (atx_sidebar_load(&ui->sb_layout, &ui->dirs, &err) != 0) {
+        atx_sidebar_free(&ui->sb_layout);
+        atx_sidebar_init(&ui->sb_layout);
+        atx_error_clear(&err);
+    }
+    atx_nav_init(&ui->nav, ui->dirs.home);
+    atx_error_clear(&err);
+    if (atx_places_build(&ui->dirs, &ui->places, &err) != 0) {
+        atx_places_free(&ui->places);
+        memset(&ui->places, 0, sizeof ui->places);
+        atx_error_clear(&err);
+    }
+    ui_build_window(ui);
+
+    char *initial = NULL;
+    if (start_path && start_path[0]) {
+        initial = g_strdup(start_path);
+    } else {
+        size_t cap = 256;
+        for (;;) {
+            char *buf = g_malloc(cap);
+            if (getcwd(buf, cap)) {
+                initial = buf;
+                break;
+            }
+            g_free(buf);
+            if (errno != ERANGE || cap > (size_t)1 << 20) {
+                initial = g_strdup(ui->dirs.home);
+                break;
+            }
+            cap *= 2;
+        }
+    }
+    if (initial && initial[0]) ui_navigate_at(ui, initial);
+    else if (ui->dirs.home) ui_navigate_at(ui, ui->dirs.home);
+    g_free(initial);
+    if (!ui->nav.current) {
+        /* Final fallback: root. */
+        ui_navigate_at(ui, "/");
+    }
+    gtk_widget_grab_focus(ui->view);
+    gtk_main();
+    /* Cleanup after main loop exits; window already destroyed. */
+    if (!ui->destroying) ui_cleanup(ui);
+    return 0;
+}

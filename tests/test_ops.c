@@ -2,7 +2,11 @@
 #define _DEFAULT_SOURCE
 #include "core/error.h"
 #include "core/paths.h"
+#include "ops/archive.h"
 #include "ops/ops.h"
+
+#include <zlib.h>
+#include <stdint.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -958,6 +962,278 @@ static void test_odd_names_permissions(const char *root) {
     (void)p;
 }
 
+
+static void wr16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+}
+
+static void wr32(unsigned char *p, unsigned long v) {
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+static unsigned char *raw_deflate(const unsigned char *src, size_t len,
+                                  size_t *out_len) {
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK)
+        return NULL;
+    size_t cap = deflateBound(&zs, (uLong)len) + 64;
+    unsigned char *out = malloc(cap);
+    if (!out) {
+        deflateEnd(&zs);
+        return NULL;
+    }
+    zs.next_in = (Bytef *)(uintptr_t)src;
+    zs.avail_in = (uInt)len;
+    zs.next_out = out;
+    zs.avail_out = (uInt)cap;
+    int r = deflate(&zs, Z_FINISH);
+    deflateEnd(&zs);
+    if (r != Z_STREAM_END) {
+        free(out);
+        return NULL;
+    }
+    *out_len = (size_t)zs.total_out;
+    return out;
+}
+
+typedef struct {
+    const char *name;
+    const char *data;
+    int method; /* 0 stored, 8 deflated */
+} ZipEnt;
+
+static int build_zip(const char *path, const ZipEnt *ents, int n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    unsigned long offsets[8];
+    unsigned long csz[8], usz[8], crc[8];
+    for (int i = 0; i < n; i++) {
+        if (i >= 8) { fclose(f); return -1; }
+        size_t len = strlen(ents[i].data);
+        unsigned char *comp = NULL;
+        size_t clen = len;
+        if (ents[i].method == 8) {
+            comp = raw_deflate((const unsigned char *)ents[i].data, len, &clen);
+            if (!comp) { fclose(f); return -1; }
+        }
+        const unsigned char *payload =
+            comp ? comp : (const unsigned char *)ents[i].data;
+        uLong c = crc32(0L, Z_NULL, 0);
+        c = crc32(c, (const unsigned char *)ents[i].data, (uInt)len);
+        size_t nlen = strlen(ents[i].name);
+        unsigned char lh[30];
+        memset(lh, 0, sizeof lh);
+        wr32(lh, 0x04034b50u);
+        wr16(lh + 4, 20);
+        wr16(lh + 8, (unsigned)(ents[i].method));
+        wr32(lh + 14, (unsigned long)c);
+        wr32(lh + 18, (unsigned long)clen);
+        wr32(lh + 22, (unsigned long)len);
+        wr16(lh + 26, (unsigned)nlen);
+        offsets[i] = (unsigned long)ftello(f);
+        fwrite(lh, 1, 30, f);
+        fwrite(ents[i].name, 1, nlen, f);
+        fwrite(payload, 1, clen, f);
+        free(comp);
+        csz[i] = (unsigned long)clen;
+        usz[i] = (unsigned long)len;
+        crc[i] = (unsigned long)c;
+    }
+    long cd_off = ftello(f);
+    for (int i = 0; i < n; i++) {
+        size_t nlen = strlen(ents[i].name);
+        unsigned char ch[46];
+        memset(ch, 0, sizeof ch);
+        wr32(ch, 0x02014b50u);
+        wr16(ch + 4, 0x031e);
+        wr16(ch + 6, 20);
+        wr16(ch + 10, (unsigned)(ents[i].method));
+        wr32(ch + 16, (unsigned long)crc[i]);
+        wr32(ch + 20, (unsigned long)csz[i]);
+        wr32(ch + 24, (unsigned long)usz[i]);
+        wr16(ch + 28, (unsigned)nlen);
+        wr32(ch + 38, (unsigned long)(0100644u << 16));
+        wr32(ch + 42, offsets[i]);
+        fwrite(ch, 1, 46, f);
+        fwrite(ents[i].name, 1, nlen, f);
+    }
+    long cd_end = ftello(f);
+    unsigned char e[22];
+    memset(e, 0, sizeof e);
+    wr32(e, 0x06054b50u);
+    wr16(e + 8, (unsigned)n);
+    wr16(e + 10, (unsigned)n);
+    wr32(e + 12, (unsigned long)(cd_end - cd_off));
+    wr32(e + 16, (unsigned long)cd_off);
+    fwrite(e, 1, 22, f);
+    fclose(f);
+    return 0;
+}
+
+static void tar_write_hdr(FILE *f, const char *name, size_t size,
+                          unsigned mode, char type, const char *link) {
+    unsigned char h[512];
+    memset(h, 0, sizeof h);
+    snprintf((char *)h, 100, "%s", name);
+    snprintf((char *)h + 100, 8, "%07o", mode & 0777);
+    snprintf((char *)h + 108, 8, "%07o", 0);
+    snprintf((char *)h + 116, 8, "%07o", 0);
+    snprintf((char *)h + 124, 12, "%011llo", (unsigned long long)size);
+    snprintf((char *)h + 136, 12, "%011llo", 0ULL);
+    memset(h + 148, ' ', 8);
+    h[156] = (unsigned char)type;
+    if (link) snprintf((char *)h + 157, 100, "%s", link);
+    memcpy(h + 257, "ustar", 6);
+    memcpy(h + 263, "00", 2);
+    unsigned sum = 0;
+    for (size_t i = 0; i < 512; i++) sum += h[i];
+    snprintf((char *)h + 148, 8, "%06o", sum);
+    h[154] = 0;
+    h[155] = ' ';
+    fwrite(h, 1, 512, f);
+}
+
+static int build_tar(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    tar_write_hdr(f, "folder/", 0, 0755, '5', NULL);
+    const char *msg = "hello tar!\n";
+    tar_write_hdr(f, "folder/hello.txt", strlen(msg), 0644, '0', NULL);
+    fwrite(msg, 1, strlen(msg), f);
+    unsigned char pad[512];
+    memset(pad, 0, sizeof pad);
+    size_t rem = strlen(msg) % 512;
+    if (rem) fwrite(pad, 1, 512 - rem, f);
+    tar_write_hdr(f, "folder/link", 0, 0777, '2', "hello.txt");
+    memset(pad, 0, sizeof pad);
+    fwrite(pad, 1, sizeof pad, f);
+    fwrite(pad, 1, sizeof pad, f);
+    fclose(f);
+    return 0;
+}
+
+static void test_create_file_archive(const char *root) {
+    AtxError err;
+    atx_error_clear(&err);
+    char base[512];
+    snprintf(base, sizeof base, "%s/arch", root);
+    CHECK(atx_op_mkdir(base, true, &err) == 0);
+
+    char nf[600];
+    snprintf(nf, sizeof nf, "%s/newfile.txt", base);
+    CHECK(atx_op_create_file(nf, &err) == 0);
+    struct stat st;
+    CHECK(stat(nf, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    atx_error_clear(&err);
+    CHECK(atx_op_create_file(nf, &err) != 0 && err.code == ATX_ERR_EXISTS);
+    CHECK(atx_op_create_file("", &err) != 0 && err.code == ATX_ERR_INVALID);
+    CHECK(atx_op_create_file(NULL, &err) != 0 && err.code == ATX_ERR_INVALID);
+
+    /* Plain tar + gzip tar. */
+    char tar[600], tgz[600], dest[600], sub[700];
+    snprintf(tar, sizeof tar, "%s/sample.tar", base);
+    snprintf(tgz, sizeof tgz, "%s/sample.tar.gz", base);
+    CHECK(build_tar(tar) == 0);
+    CHECK(atx_archive_is_supported(tar));
+    CHECK(!atx_archive_is_supported(nf));
+    FILE *in = fopen(tar, "rb");
+    CHECK(in != NULL);
+    if (in) {
+        gzFile gz = gzopen(tgz, "wb");
+        CHECK(gz != NULL);
+        unsigned char buf[1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+            if (gz) CHECK(gzwrite(gz, buf, (unsigned)n) == (int)n);
+        }
+        fclose(in);
+        if (gz) CHECK(gzclose(gz) == Z_OK);
+    }
+    CHECK(atx_archive_is_supported(tgz));
+    snprintf(dest, sizeof dest, "%s/out-tar", base);
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(tar, dest, false, &err) == 0);
+    snprintf(sub, sizeof sub, "%s/folder/hello.txt", dest);
+    char *got = get_file(sub);
+    CHECK_STR(got, "hello tar!\n");
+    free(got);
+    char *link = NULL;
+    snprintf(sub, sizeof sub, "%s/folder/link", dest);
+    CHECK(is_link(sub));
+    if (is_link(sub)) {
+        char lbuf[128];
+        ssize_t ln = readlink(sub, lbuf, sizeof lbuf - 1);
+        if (ln > 0) {
+            lbuf[ln] = 0;
+            link = strdup(lbuf);
+        }
+    }
+    CHECK_STR(link, "hello.txt");
+    free(link);
+    /* Existing destination fails without overwrite, succeeds with it. */
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(tar, dest, false, &err) != 0 &&
+          err.code == ATX_ERR_EXISTS);
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(tar, dest, true, &err) == 0);
+
+    snprintf(dest, sizeof dest, "%s/out-tgz", base);
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(tgz, dest, false, &err) == 0);
+    snprintf(sub, sizeof sub, "%s/folder/hello.txt", dest);
+    got = get_file(sub);
+    CHECK_STR(got, "hello tar!\n");
+    free(got);
+
+    /* ZIP with stored and deflated entries. */
+    ZipEnt ents[2] = {
+        {"z.txt", "zip stored data", 0},
+        {"deflated.txt", "zip deflated data repeated repeated repeated", 8},
+    };
+    char zpath[600];
+    snprintf(zpath, sizeof zpath, "%s/sample.zip", base);
+    CHECK(build_zip(zpath, ents, 2) == 0);
+    CHECK(atx_archive_is_supported(zpath));
+    snprintf(dest, sizeof dest, "%s/out-zip", base);
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(zpath, dest, false, &err) == 0);
+    snprintf(sub, sizeof sub, "%s/z.txt", dest);
+    got = get_file(sub);
+    CHECK_STR(got, "zip stored data");
+    free(got);
+    snprintf(sub, sizeof sub, "%s/deflated.txt", dest);
+    got = get_file(sub);
+    CHECK_STR(got, "zip deflated data repeated repeated repeated");
+    free(got);
+
+    /* Unsafe entry paths are rejected and create nothing outside dest. */
+    ZipEnt evil[1] = {{"../zip-escape.txt", "no", 0}};
+    char ez[600], edest[600], escaped[700];
+    snprintf(ez, sizeof ez, "%s/evil.zip", base);
+    CHECK(build_zip(ez, evil, 1) == 0);
+    snprintf(edest, sizeof edest, "%s/out-evil", base);
+    snprintf(escaped, sizeof escaped, "%s/zip-escape.txt", base);
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(ez, edest, false, &err) != 0 &&
+          err.code == ATX_ERR_INVALID);
+    CHECK(!exists(escaped));
+
+    /* Malformed / unsupported archives fail gracefully. */
+    char bad[600];
+    snprintf(bad, sizeof bad, "%s/bad.zip", base);
+    put_file(bad, "not an archive");
+    atx_error_clear(&err);
+    CHECK(atx_op_extract(bad, edest, false, &err) != 0 &&
+          err.code == ATX_ERR_UNSUPPORTED);
+    CHECK(atx_op_extract(NULL, edest, false, &err) != 0);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/atex-ops-test-XXXXXX";
     char *root = mkdtemp(tmpl);
@@ -971,6 +1247,7 @@ int main(void) {
     test_trash_permanent(root);
     test_preflight(root);
     test_odd_names_permissions(root);
+    test_create_file_archive(root);
     rm_tree(root);
     /* Also clean trash home under root (already inside). */
     printf("atex ops tests: %d checks, %d failures\n", checks, failures);

@@ -84,6 +84,9 @@ void atx_delete_options_init(AtxDeleteOptions *opts);
 
 int atx_op_mkdir(const char *path, bool parents, AtxError *err);
 
+/* Create a new empty regular file, failing if anything already exists. */
+int atx_op_create_file(const char *path, AtxError *err);
+
 /* Rename src to dst using conflict policy. Same filesystem only; fails with
  * EXDEV-style error when crossing devices (use atx_op_move for that). */
 int atx_op_rename(const char *src, const char *dst, AtxConflictPolicy conflict,

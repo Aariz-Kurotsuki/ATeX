@@ -1,0 +1,76 @@
+#include "core/theme.h"
+
+#include <string.h>
+
+static const AtxThemePreset presets[] = {
+    {"light", "Light",
+     "#eef1f5", "#ffffff", "#e2e7ee", "#e6eaf0", "#1b2230",
+     "#2563eb", "#ffffff", "#c4ccd8"},
+    {"dark", "Dark",
+     "#20242c", "#2a2f39", "#191c22", "#232831", "#e8ebf2",
+     "#4c8dff", "#ffffff", "#3c4350"},
+    {"midnight", "Midnight",
+     "#0f172a", "#172136", "#0c1324", "#121c30", "#dbe6ff",
+     "#38bdf8", "#04121e", "#263551"},
+    {"nord", "Nord",
+     "#2e3440", "#3b4252", "#272c36", "#2b303b", "#eceff4",
+     "#88c0d0", "#1e2430", "#4c566a"},
+    {"forest", "Forest",
+     "#1d2a22", "#24362b", "#16221b", "#1a2820", "#e6f2e9",
+     "#4ade80", "#0a1f12", "#355443"},
+    {"rose", "Rose",
+     "#f7edf1", "#fff8fa", "#efe1e7", "#f2e5ea", "#3a2430",
+     "#d9467a", "#ffffff", "#d9bfc9"},
+};
+
+size_t atx_theme_count(void) {
+    return sizeof presets / sizeof presets[0];
+}
+
+const AtxThemePreset *atx_theme_at(size_t index) {
+    if (index >= atx_theme_count()) return NULL;
+    return &presets[index];
+}
+
+static int ascii_lower_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    for (; *a && *b; a++, b++) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+const AtxThemePreset *atx_theme_find(const char *id) {
+    if (!id) return NULL;
+    for (size_t i = 0; i < atx_theme_count(); i++) {
+        if (ascii_lower_eq(id, presets[i].id)) return &presets[i];
+    }
+    return NULL;
+}
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool atx_color_parse_hex(const char *text, char out[ATX_COLOR_LEN]) {
+    if (!text || !out) return false;
+    if (text[0] == '#') text++;
+    if (strlen(text) != 6) return false;
+    for (int i = 0; i < 6; i++) {
+        if (hex_digit(text[i]) < 0) return false;
+    }
+    static const char digits[] = "0123456789abcdef";
+    out[0] = '#';
+    for (int i = 0; i < 6; i++) {
+        int v = hex_digit(text[i]);
+        out[i + 1] = digits[v];
+    }
+    out[7] = '\0';
+    return true;
+}

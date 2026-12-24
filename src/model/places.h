@@ -20,6 +20,7 @@ typedef struct {
     char *label;
     char *path;
     AtxPlaceKind kind;
+    bool external; /* removable media / under /media, /run/media or /mnt */
 } AtxPlace;
 
 typedef struct {

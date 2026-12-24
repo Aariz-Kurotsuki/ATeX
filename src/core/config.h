@@ -5,6 +5,7 @@
 
 #include "core/error.h"
 #include "core/paths.h"
+#include "core/theme.h"
 
 typedef enum {
     ATX_SORT_NAME = 0,
@@ -19,11 +20,33 @@ typedef enum {
     ATX_VIEW_GRID
 } AtxViewMode;
 
+typedef enum {
+    ATX_DENSITY_COMPACT = 0,
+    ATX_DENSITY_NORMAL,
+    ATX_DENSITY_COMFORTABLE
+} AtxDensity;
+
 typedef struct {
     bool show_hidden;
     AtxSortKey sort_key;
     bool sort_descending;
     AtxViewMode view;
+    int icon_size; /* grid icon size in pixels (48..128, default 88) */
+    AtxDensity density; /* row/cell spacing and toolbar padding */
+    int sidebar_width; /* pixels (160..400, default 214) */
+    /* "system", a palette id from core/theme.h, or "custom". */
+    char theme[16];
+    /* Effective colors for preset/custom themes; empty when theme=system. */
+    char color_bg[ATX_COLOR_LEN];
+    char color_surface[ATX_COLOR_LEN];
+    char color_sidebar[ATX_COLOR_LEN];
+    char color_header[ATX_COLOR_LEN];
+    char color_text[ATX_COLOR_LEN];
+    char color_accent[ATX_COLOR_LEN];
+    char color_selection_text[ATX_COLOR_LEN];
+    char color_border[ATX_COLOR_LEN];
+    int header_transparency; /* percent 0..80, default 0 (opaque) */
+    bool header_blur; /* ask compositor to blur behind the header bars */
     bool confirm_delete;
     bool follow_symlinks;
     bool durable_copies;
@@ -34,5 +57,6 @@ typedef struct {
 void atx_config_init(AtxConfig *cfg);
 char *atx_config_path(const AtxDirs *dirs, AtxError *err);
 int atx_config_load(AtxConfig *cfg, const AtxDirs *dirs, AtxError *err);
+int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err);
 
 #endif

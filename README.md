@@ -1,7 +1,7 @@
 # ATEX — ATLAS Explorer
 
 ATEX is the ATLAS file manager: a fast, safe, lightweight file manager built on a
-headless C99 core with an optional GTK UI later.
+headless C99 core with an optional GTK3 + Cairo desktop UI.
 
 The core is intentionally independent of any desktop toolkit: `make` builds a
 small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
@@ -9,7 +9,8 @@ small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 ## Build and test
 
 ```sh
-make              # build ./atex (headless CLI)
+make              # build ./atex (headless CLI, no desktop dependencies)
+make ui           # build ./atex-ui (optional GTK3 + Cairo desktop UI)
 make PORTABLE=1   # build without native CPU tuning
 make test         # run all core, filesystem, model, ops, watch, query, status, hardening, and fallback tests
 make san          # build and run the full test suite under AddressSanitizer + UBSan
@@ -17,8 +18,110 @@ make bench        # run scan and copy benchmarks
 make bench-fallback # copy benchmark with accelerated paths compiled out
 make headers      # compile each public header standalone
 make minimal      # verify the headless binary links no GTK/D-Bus/GVfs libs
-make install      # install atex into /usr/local/bin
+make install      # install the headless atex CLI into /usr/local/bin
+make install-ui   # install atex-ui, desktop entry, and icon into /usr/local
+make install-all  # install CLI and desktop UI system-wide (PREFIX=/usr/local)
 ```
+
+`make install-all PREFIX=/usr` or `DESTDIR=/some/staging` works for packaged
+system installs. The desktop entry registers ATEX as a file manager for
+directories; `atex-ui` finds its icon from the installed `atex.svg`.
+
+## Desktop UI (optional)
+
+`make ui` builds `atex-ui` when GTK3 and zlib development files are
+available. The default `make` target does not build it and links no GTK
+libraries; zlib is used for in-process archive extraction.
+
+```sh
+./atex-ui [PATH]
+```
+
+The UI is a File Explorer-style shell backed only by the headless core:
+custom virtualised Cairo file view (Details, List, Grid) under a tab bar
+(window tab + New window), navigation row (Back/Forward/Up/Refresh), rounded
+breadcrumb address bar (click any blank part of the bar, or `Ctrl+L`, to edit
+the path with directory suggestions under the entry; Tab completes, Up/Down
+selects, Enter opens) and search box (`Ctrl+F`); a command bar with New,
+Cut/Copy/Paste, Rename, Delete, Sort, View, Filter, a Hidden toggle (also in
+Filter as "Show hidden files"), an overflow menu and a Details button; and a
+grouped sidebar (Main Menu with XDG folders and bookmarks, then This PC with
+Home for the complete home folder, root, mounts, Trash, and External storage /
+Other devices / Network slots listing removable and gvfs mounts when present)
+with active-row sync. Sidebar entries (including This PC's Home) can be
+dragged to reorder them, dropped between rows or onto a category
+header/section to move them to that category, and folders can be dragged
+straight from the file list into the sidebar. Right-clicking a sidebar entry
+offers Open, Copy Path, Pin/Unpin from Quick access, Add/Remove Favorites,
+description add/edit/remove, and Remove from Sidebar; hidden entries persist
+and More >
+Reset Sidebar restores the defaults. The arrangement persists in
+`$XDG_DATA_HOME/atex/sidebar.tsv`. Also inline rename (`F2`), New folder
+(`Ctrl+Shift+N`), Cut/Copy/Paste (`Ctrl+X/C/V`) with conflict choices,
+Delete-to-Trash (`Delete`) and permanent delete (`Shift+Delete`), type-ahead
+selection, multi-select, context menus, inline error dialogs, and a status
+bar with item/selection totals. Right-clicking empty space offers View,
+Sort by, New (Folder/File), Paste, Select All, Copy Folder Path, Open in
+Terminal, Show Hidden Files, Refresh and Properties; right-clicking an item
+adds Open With, an Extract submenu for ZIP/TAR/TAR.GZ archives (Extract Here,
+Extract to "name/", Extract to…), Copy Path and Properties. Toolbar menu
+buttons such as New and Extract expand on hover after a short delay, with no
+idle timers; selecting an archive enables the Extract button with the same
+choices. New file is also available as `Ctrl+Alt+N`, Select All as `Ctrl+A`,
+and Properties shows name, location, type, size, modified time, permissions
+and full path. Extraction runs in process on zlib with validated entry paths
+(no absolute paths, `..`, or symlink escapes), replaces files only after an
+overwrite confirmation, and rejects unsupported or malformed archives with a
+clear error. Grid is the default view: large icons with
+an optional short description under each name (also shown in the Details
+column). More > Settings opens a tabbed dialog with live preview and saves on
+close: the Theme tab has System plus Light, Dark, Midnight, Nord, Forest and
+Rose presets, a Custom mode, eight color pickers covering window, content,
+sidebar, header/toolbar, text, accent/selection, selection text and borders
+(also applied to dialogs), and a Reset to system theme button; the Layout tab
+adjusts grid icon size (48-128 px, default 88), row density
+(Compact/Normal/Comfortable), sidebar width (160-400 px, default 214),
+startup view (Details/List/Grid) and show-hidden, with Reset layout defaults;
+the Folder icons tab lists the dedicated folder-icon names. The Theme tab also
+has Header glass controls: Header transparency (0-80%) and Blur behind header
+bars. They affect only the title/tab bar, address/name bar and command bar;
+individual tabs and the rest of the window stay solid. On a compositing window
+manager the bars become translucent and, when the compositor supports the
+`_KDE_NET_WM_BLUR_BEHIND_REGION` hint, the background behind those bars is
+blurred. Without a compositor the bars gracefully stay opaque. Everything
+persists in `$XDG_CONFIG_HOME/atex/atex.conf` (`theme`, `color_*`,
+`header_transparency`, `header_blur`, `density`, `sidebar_width`,
+`icon_size`, `view`, `show_hidden`). The Home/Main Menu Quick
+access view always stays on Grid and ignores layout changes. Home shows a reference-style Quick access section with only pinned
+folders (the six main folders by default: Desktop, Downloads, Documents,
+Pictures, Music, Videos) as horizontal tiles with a pin button and the
+description as the subtitle line when set. Clicking the pin unpins the
+folder; right-click a main folder or a sidebar entry for Pin/Unpin from
+Quick access. Under the tiles, Favorites lists files/folders marked with
+Add to Favorites from any item's context menu, and Recent lists files opened
+in ATEX with name, modified time and location; both sections collapse via
+their header chevrons, open on double-click, and have a context menu to
+remove entries or clear Recent. Favorites and Recent live in
+`$XDG_DATA_HOME/atex/favorites.tsv` and `$XDG_DATA_HOME/atex/recent.tsv`.
+Pins live in `$XDG_DATA_HOME/atex/pins.tsv`. Typing in search
+searches the whole folder. Add, edit or remove a description from any item's
+context menu, up to 160 characters. Descriptions live in
+`$XDG_DATA_HOME/atex/descriptions.tsv` and follow renames, moves and deletes
+made in the UI.
+Metadata is loaded lazily for visible rows only. Directory changes use the
+existing inotify watch on demand; if watching is unavailable the UI says so
+and falls back to manual or focus refresh without polling. Thumbnails stay
+off by default (`thumbnails=false` in config). File-view icons use the
+colorful Adwaita icon theme (so folders stay blue regardless of the active
+desktop theme) with built-in Cairo fallback glyphs. Folders named Desktop,
+Documents, Downloads, Music, Pictures, Videos, Projects, Public, Templates,
+Home, Trash or Bookmarks (plus common aliases such as Document, Download,
+Picture, Photos, Video, Movies, Project and Template, case-insensitive) show
+their dedicated Adwaita icon in Grid, List, Details, Quick access tiles,
+Favorites, Recent and the sidebar, while other folders keep the standard
+folder icon; the sidebar and window title use the matching symbolic icon when
+available. Closing the window stops the watch and leaves no daemon or
+background service running.
 
 ## Current foundation
 

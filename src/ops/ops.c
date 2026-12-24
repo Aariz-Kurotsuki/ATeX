@@ -1703,6 +1703,25 @@ static int check_not_into_self(const char *src, const char *target,
 /* ------------------------------------------------------------------ */
 /* Public operations                                                   */
 
+int atx_op_create_file(const char *path, AtxError *err) {
+    if (!path || !path[0]) {
+        atx_error_set(err, ATX_ERR_INVALID, "invalid path");
+        return -1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        int e = errno;
+        atx_error_set_errno(err, atx_map_errno(e), e, path);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        int e = errno;
+        atx_error_set_errno(err, atx_map_errno(e), e, path);
+        return -1;
+    }
+    return 0;
+}
+
 int atx_op_mkdir(const char *path, bool parents, AtxError *err) {
     if (!path || !path[0]) {
         atx_error_set(err, ATX_ERR_INVALID, "invalid path");

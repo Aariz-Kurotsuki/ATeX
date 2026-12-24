@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ATeX - File Explorer
+GenericName=File Manager
+Comment=ATLAS Explorer file manager (GTK3 + Cairo)
+Exec=atex-ui %F
+Icon=atex
+Terminal=false
+Categories=Utility;FileManager;FileTools;
+MimeType=inode/directory;
+Keywords=file;manager;explorer;folder;atlas;
+StartupNotify=true
+StartupWMClass=atex-ui
