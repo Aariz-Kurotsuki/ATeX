@@ -1,0 +1,13 @@
+/atex
+/build/
+/tests/run_tests
+/tests/run_fs_tests
+/tests/bench_scan
+/tests/*.o
+/tests/*.d
+/src/**/*.o
+*.o
+*.d
+*.gcda
+*.gcno
+*.gcov
