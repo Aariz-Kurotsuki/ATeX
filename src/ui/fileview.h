@@ -59,6 +59,22 @@ void atx_file_view_clear_selection(AtxFileView *view);
 void atx_file_view_select_all(AtxFileView *view);
 void atx_file_view_focus_first(AtxFileView *view);
 
+/* Cached selection totals (no filesystem I/O). *complete_out is false while
+ * some selected entries still lack metadata. */
+void atx_file_view_selection_summary(AtxFileView *view, size_t *count_out,
+                                     uint64_t *bytes_out,
+                                     bool *complete_out);
+/* Show an animated loading state (with an empty listing). */
+void atx_file_view_set_loading(AtxFileView *view, bool loading);
+bool atx_file_view_is_loading(AtxFileView *view);
+/* Empty-state message shown instead of the default when no items are visible. */
+void atx_file_view_set_empty_message(AtxFileView *view, const char *message);
+/* Apply background-loaded metadata to the current listing if path/count
+ * still match; redraws and emits selection-changed when anything changed. */
+bool atx_file_view_apply_stats(AtxFileView *view, const AtxDirListing *stats);
+/* Call after metadata (stats) was filled in on an existing listing. */
+void atx_file_view_listing_updated(AtxFileView *view);
+
 /* Inline rename: shows an entry over the selected entry. Emits
  * "rename-committed" (const char *old_path, const char *new_name). */
 void atx_file_view_begin_rename(AtxFileView *view, const char *path);

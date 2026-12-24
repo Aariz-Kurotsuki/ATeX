@@ -71,6 +71,7 @@ typedef struct {
     GtkWidget *preview_image;
     GtkWidget *preview_meta_grid;
     GtkWidget *preview_fullscreen;
+    GtkWidget *preview_fs_area;
     GdkPixbuf *preview_pixbuf;
     GdkCursor *preview_hand_cursor;
     char *preview_path;
@@ -79,12 +80,24 @@ typedef struct {
     int preview_orig_h;
     bool preview_hover;
     bool preview_fs_hover;
+    bool preview_loading;
+    guint preview_gen;
+    guint fullscreen_gen;
+    double preview_anim;
+    double preview_phase;
+    gint64 preview_anim_last;
+    guint preview_timer;
     GtkWidget *sb_drop_row;
     guint sb_idle; /* deferred sidebar rebuild after a drop */
     int sb_drop_mode; /* 0 none, 1 above, 2 below, 3 into */
     int sb_pending_cat;
     size_t sb_pending_idx;
     GtkWidget *status_left, *status_right;
+    GtkWidget *status_spinner;
+    guint status_idle;
+    guint scan_gen;
+    bool scan_busy;
+    char *pending_select_path;
     GtkWidget *context_menu;
     GtkWidget *settings_dialog;
     GtkWidget *settings_scale;
@@ -142,6 +155,8 @@ static void ui_open_admin_window(AtxUi *ui, const char *path);
 static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data);
 static void ui_preview_open(AtxUi *ui, const char *path);
 static void ui_preview_close(AtxUi *ui);
+static void ui_runtime_stop(AtxUi *ui);
+static gboolean ui_on_window_destroy(GtkWidget *widget, gpointer data);
 
 #define UI_PREVIEW_MAX_FILE (64u * 1024u * 1024u)
 
@@ -189,8 +204,10 @@ static void ui_show_error(AtxUi *ui, const AtxError *err) {
     ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
 }
 
-static void ui_publish_status(AtxUi *ui) {
-    if (!ui->nav.current) return;
+static gboolean ui_publish_status_idle(gpointer data) {
+    AtxUi *ui = data;
+    ui->status_idle = 0;
+    if (!ui || ui->destroying || !ui->nav.current) return G_SOURCE_REMOVE;
     AtxStatus st;
     atx_status_init(&st);
     AtxError err;
@@ -200,27 +217,36 @@ static void ui_publish_status(AtxUi *ui) {
         (void)atx_status_publish(&st, &ui->dirs, &err);
     }
     atx_status_clear(&st);
+    return G_SOURCE_REMOVE;
 }
 
+/* Publishing writes a small cache file; defer it so navigation paints first. */
+static void ui_publish_status(AtxUi *ui) {
+    if (!ui || ui->destroying || ui->status_idle) return;
+    ui->status_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+                                      ui_publish_status_idle, ui, NULL);
+}
+
+static void ui_spinner_set(AtxUi *ui, bool busy) {
+    if (!ui || !ui->status_spinner) return;
+    gtk_widget_set_visible(ui->status_spinner, busy);
+    if (busy) gtk_spinner_start(GTK_SPINNER(ui->status_spinner));
+    else gtk_spinner_stop(GTK_SPINNER(ui->status_spinner));
+}
+
+/* Selection totals come from cached listing metadata, never from stat() on
+ * the UI thread, so Select All stays instant in huge folders. */
 static const char *ui_selection_size_str(AtxUi *ui, size_t *count_out,
                                          uint64_t *bytes_out) {
     size_t n = 0;
-    char **paths = atx_file_view_get_selected_paths(ATX_FILE_VIEW(ui->view), &n);
     uint64_t bytes = 0;
-    for (size_t i = 0; i < n; i++) {
-        AtxEntry e;
-        memset(&e, 0, sizeof e);
-        AtxError err;
-        atx_error_clear(&err);
-        if (atx_stat_path(paths[i], &e, &err) == 0) {
-            if (e.kind == ATX_KIND_FILE && e.stat_ok) bytes += e.size;
-            atx_entry_clear(&e);
-        }
-    }
-    g_strfreev(paths);
+    bool complete = true;
+    if (ui && ui->view)
+        atx_file_view_selection_summary(ATX_FILE_VIEW(ui->view), &n, &bytes,
+                                        &complete);
     if (count_out) *count_out = n;
     if (bytes_out) *bytes_out = bytes;
-    return NULL;
+    return complete ? NULL : "partial";
 }
 
 static void ui_format_size(uint64_t bytes, char *buf, size_t n) {
@@ -261,22 +287,30 @@ static char *ui_single_selected_path(AtxUi *ui) {
 static void ui_update_selection(AtxUi *ui) {
     size_t sel_n = 0;
     uint64_t sel_bytes = 0;
-    (void)ui_selection_size_str(ui, &sel_n, &sel_bytes);
+    bool loading = atx_file_view_is_loading(ATX_FILE_VIEW(ui->view));
+    const char *size_state = ui_selection_size_str(ui, &sel_n, &sel_bytes);
     const AtxDirListing *l = atx_file_view_get_listing(ATX_FILE_VIEW(ui->view));
     size_t total = l ? l->count : 0;
     size_t shown = atx_file_view_visible_count(ATX_FILE_VIEW(ui->view));
     const char *filter = gtk_entry_get_text(GTK_ENTRY(ui->search_entry));
     char buf[256];
-    if (filter && filter[0])
+    if (loading)
+        snprintf(buf, sizeof buf, "Loading folder\xe2\x80\xa6");
+    else if (filter && filter[0])
         snprintf(buf, sizeof buf, "%zu of %zu items", shown, total);
     else
         snprintf(buf, sizeof buf, "%zu item%s", shown, shown == 1 ? "" : "s");
-    if (sel_n > 0) {
-        char sz[48];
-        ui_format_size(sel_bytes, sz, sizeof sz);
+    if (!loading && sel_n > 0) {
         size_t used = strlen(buf);
-        snprintf(buf + used, sizeof buf - used, "   |   %zu selected (%s)",
-                 sel_n, sz);
+        if (size_state) {
+            snprintf(buf + used, sizeof buf - used, "   |   %zu selected",
+                     sel_n);
+        } else {
+            char sz[48];
+            ui_format_size(sel_bytes, sz, sizeof sz);
+            snprintf(buf + used, sizeof buf - used,
+                     "   |   %zu selected (%s)", sel_n, sz);
+        }
     }
     gtk_label_set_text(GTK_LABEL(ui->status_left), buf);
     bool has_sel = sel_n > 0;
@@ -571,6 +605,15 @@ static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
     atx_file_view_set_view_mode(ATX_FILE_VIEW(ui->view),
                                 quick ? ATX_VIEW_GRID : ui->cfg.view);
     atx_file_view_set_listing(ATX_FILE_VIEW(ui->view), listing);
+    if (ui->pending_select_path) {
+        char *pdir = g_path_get_dirname(ui->pending_select_path);
+        if (pdir && new_path && strcmp(pdir, new_path) == 0) {
+            atx_file_view_select_path(ATX_FILE_VIEW(ui->view),
+                                      ui->pending_select_path);
+            g_clear_pointer(&ui->pending_select_path, g_free);
+        }
+        g_free(pdir);
+    }
     ui_update_view_controls(ui);
     ui_update_title(ui);
     ui_update_nav_buttons(ui);
@@ -580,21 +623,228 @@ static void ui_install_listing(AtxUi *ui, AtxDirListing *listing) {
     ui_publish_status(ui);
 }
 
-static void ui_reload(AtxUi *ui) {
-    if (!ui->nav.current) return;
-    AtxListOptions opts;
-    atx_list_options_init(&opts);
-    opts.show_hidden = ui->cfg.show_hidden;
-    opts.sort_key = ui->cfg.sort_key;
-    opts.sort_descending = ui->cfg.sort_descending;
+/* ---------------- async scanning / metadata ---------------- */
+
+typedef struct {
+    guint gen;
+    char *path;
     AtxDirListing listing;
+    AtxDirListing stats_snapshot;
+    bool has_snapshot;
     AtxError err;
-    atx_error_clear(&err);
-    if (atx_dir_scan(ui->nav.current, &opts, &listing, &err) != 0) {
-        if (!ui->destroying) ui_show_error(ui, &err);
+    bool ok;
+} UiScanResult;
+
+typedef struct {
+    guint gen;
+    char *path;
+    AtxListOptions opts;
+} UiScanJob;
+
+typedef struct {
+    guint gen;
+    AtxDirListing listing;
+} UiStatJob;
+
+typedef struct {
+    guint gen;
+    char *path;
+    AtxDirListing listing;
+} UiStatResult;
+
+static void ui_scan_result_free(gpointer ptr) {
+    UiScanResult *r = ptr;
+    if (!r) return;
+    atx_dir_listing_free(&r->listing);
+    atx_dir_listing_free(&r->stats_snapshot);
+    g_free(r->path);
+    g_free(r);
+}
+
+static void ui_scan_job_free(gpointer ptr) {
+    UiScanJob *job = ptr;
+    if (!job) return;
+    g_free(job->path);
+    g_free(job);
+}
+
+static void ui_stat_job_free(gpointer ptr) {
+    UiStatJob *job = ptr;
+    if (!job) return;
+    atx_dir_listing_free(&job->listing);
+    g_free(job);
+}
+
+static void ui_stat_result_free(gpointer ptr) {
+    UiStatResult *r = ptr;
+    if (!r) return;
+    atx_dir_listing_free(&r->listing);
+    g_free(r->path);
+    g_free(r);
+}
+
+/* Deep-copy names/metadata; runs in the scan worker thread, never on the UI
+ * thread, so the UI listing can be shown while metadata loads. */
+static bool ui_listing_clone(const AtxDirListing *src, AtxDirListing *dst) {
+    memset(dst, 0, sizeof *dst);
+    dst->path = src->path ? g_strdup(src->path) : NULL;
+    dst->complete = src->complete;
+    dst->stat_failures = src->stat_failures;
+    if (!dst->path && src->path) return false;
+    if (src->count == 0) {
+        dst->count = 0;
+        return true;
+    }
+    dst->entries = g_try_new0(AtxEntry, src->count);
+    if (!dst->entries) return false;
+    for (size_t i = 0; i < src->count; i++) {
+        dst->entries[i] = src->entries[i];
+        dst->entries[i].name = g_strdup(src->entries[i].name);
+        if (!dst->entries[i].name) {
+            dst->count = i;
+            atx_dir_listing_free(dst);
+            return false;
+        }
+    }
+    dst->count = src->count;
+    return true;
+}
+
+static void ui_scan_thread(GTask *task, gpointer source, gpointer data,
+                           GCancellable *cancellable) {
+    (void)source;
+    (void)cancellable;
+    UiScanJob *job = data;
+    UiScanResult *r = g_new0(UiScanResult, 1);
+    r->gen = job->gen;
+    r->path = g_strdup(job->path);
+    atx_error_clear(&r->err);
+    if (atx_dir_scan(job->path, &job->opts, &r->listing, &r->err) == 0) {
+        r->ok = true;
+        if (r->listing.count > 0) {
+            bool need_stats = false;
+            for (size_t i = 0; i < r->listing.count; i++) {
+                if (!r->listing.entries[i].stat_loaded) {
+                    need_stats = true;
+                    break;
+                }
+            }
+            if (need_stats &&
+                ui_listing_clone(&r->listing, &r->stats_snapshot))
+                r->has_snapshot = true;
+        }
+    }
+    g_task_return_pointer(task, r, ui_scan_result_free);
+}
+
+static void ui_stat_thread(GTask *task, gpointer source, gpointer data,
+                           GCancellable *cancellable) {
+    (void)source;
+    (void)cancellable;
+    UiStatJob *job = data;
+    (void)atx_dir_listing_load_stats(&job->listing);
+    UiStatResult *r = g_new0(UiStatResult, 1);
+    r->gen = job->gen;
+    r->path = job->listing.path ? g_strdup(job->listing.path) : NULL;
+    r->listing = job->listing;
+    memset(&job->listing, 0, sizeof job->listing);
+    g_task_return_pointer(task, r, ui_stat_result_free);
+}
+
+static void ui_stat_done(GObject *source, GAsyncResult *res, gpointer data) {
+    (void)source;
+    AtxUi *ui = data;
+    UiStatResult *r = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (!r) return;
+    if (ui->destroying || r->gen != ui->scan_gen) {
+        ui_stat_result_free(r);
         return;
     }
-    ui_install_listing(ui, &listing);
+    (void)atx_file_view_apply_stats(ATX_FILE_VIEW(ui->view), &r->listing);
+    ui_stat_result_free(r);
+}
+
+static void ui_scan_done(GObject *source, GAsyncResult *res, gpointer data) {
+    (void)source;
+    AtxUi *ui = data;
+    UiScanResult *r = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (!r) return;
+    if (ui->destroying || r->gen != ui->scan_gen) {
+        ui_scan_result_free(r);
+        return;
+    }
+    ui->scan_busy = false;
+    ui_spinner_set(ui, false);
+    if (!r->ok) {
+        AtxError err = r->err;
+        atx_file_view_set_loading(ATX_FILE_VIEW(ui->view), false);
+        if (!atx_file_view_get_listing(ATX_FILE_VIEW(ui->view))) {
+            atx_file_view_set_empty_message(
+                ATX_FILE_VIEW(ui->view),
+                err.message[0] ? err.message : "Cannot open this folder");
+        }
+        ui_update_selection(ui);
+        if (!ui->destroying)
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                            err.message[0] ? err.message
+                                           : "Cannot open this folder");
+        ui_scan_result_free(r);
+        return;
+    }
+    ui_install_listing(ui, &r->listing);
+    if (r->has_snapshot) {
+        UiStatJob *sjob = g_new0(UiStatJob, 1);
+        sjob->gen = r->gen;
+        sjob->listing = r->stats_snapshot;
+        memset(&r->stats_snapshot, 0, sizeof r->stats_snapshot);
+        r->has_snapshot = false;
+        GTask *stask = g_task_new(NULL, NULL, ui_stat_done, ui);
+        g_task_set_task_data(stask, sjob, ui_stat_job_free);
+        g_task_run_in_thread(stask, ui_stat_thread);
+        g_object_unref(stask);
+    }
+    ui_scan_result_free(r);
+}
+
+static void ui_scan_start(AtxUi *ui, bool clear_view) {
+    if (!ui || ui->destroying || !ui->nav.current) return;
+    guint gen = ++ui->scan_gen;
+    if (clear_view) {
+        ui_preview_close(ui);
+        g_clear_pointer(&ui->pending_select_path, g_free);
+        atx_file_view_clear_selection(ATX_FILE_VIEW(ui->view));
+        atx_file_view_set_listing(ATX_FILE_VIEW(ui->view), NULL);
+        atx_file_view_set_empty_message(ATX_FILE_VIEW(ui->view), NULL);
+        atx_file_view_set_loading(ATX_FILE_VIEW(ui->view), true);
+        /* Update path chrome immediately so the old folder's title,
+         * breadcrumb and sidebar highlight never linger during a slow scan. */
+        ui_update_title(ui);
+        ui_update_nav_buttons(ui);
+        ui_build_breadcrumbs(ui);
+        ui_sync_sidebar(ui);
+        ui_update_selection(ui);
+    } else if (!atx_file_view_get_listing(ATX_FILE_VIEW(ui->view))) {
+        atx_file_view_set_loading(ATX_FILE_VIEW(ui->view), true);
+        ui_update_selection(ui);
+    }
+    ui->scan_busy = true;
+    ui_spinner_set(ui, true);
+    UiScanJob *job = g_new0(UiScanJob, 1);
+    job->gen = gen;
+    job->path = g_strdup(ui->nav.current);
+    atx_list_options_init(&job->opts);
+    job->opts.show_hidden = ui->cfg.show_hidden;
+    job->opts.sort_key = ui->cfg.sort_key;
+    job->opts.sort_descending = ui->cfg.sort_descending;
+    GTask *task = g_task_new(NULL, NULL, ui_scan_done, ui);
+    g_task_set_task_data(task, job, ui_scan_job_free);
+    g_task_run_in_thread(task, ui_scan_thread);
+    g_object_unref(task);
+}
+
+static void ui_reload(AtxUi *ui) {
+    if (!ui || !ui->nav.current) return;
+    ui_scan_start(ui, false);
 }
 
 static char *ui_resolve_input(AtxUi *ui, const char *input, AtxError *err) {
@@ -634,19 +884,20 @@ static void ui_navigate_at_home(AtxUi *ui, const char *input,
         ui_show_error(ui, &err);
         return;
     }
-    AtxListOptions opts;
-    atx_list_options_init(&opts);
-    opts.show_hidden = ui->cfg.show_hidden;
-    opts.sort_key = ui->cfg.sort_key;
-    opts.sort_descending = ui->cfg.sort_descending;
-    AtxDirListing listing;
-    if (atx_dir_scan(abs, &opts, &listing, &err) != 0) {
+    struct stat st;
+    if (stat(abs, &st) != 0) {
+        atx_error_set_errno(&err, ATX_ERR_IO, errno, abs);
+        ui_show_error(ui, &err);
+        free(abs);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        atx_error_set(&err, ATX_ERR_NOT_DIR, "%s is not a folder", abs);
         ui_show_error(ui, &err);
         free(abs);
         return;
     }
     if (atx_nav_go(&ui->nav, abs, &err) != 0) {
-        atx_dir_listing_free(&listing);
         ui_show_error(ui, &err);
         free(abs);
         return;
@@ -660,7 +911,7 @@ static void ui_navigate_at_home(AtxUi *ui, const char *input,
     gtk_entry_set_text(GTK_ENTRY(ui->search_entry), "");
     ui->syncing_filter = false;
     atx_file_view_set_filter(ATX_FILE_VIEW(ui->view), "");
-    ui_install_listing(ui, &listing);
+    ui_scan_start(ui, true);
     ui_watch_start(ui);
 }
 
@@ -1038,8 +1289,57 @@ static void ui_round_rect(cairo_t *cr, double x, double y, double w,
     cairo_close_path(cr);
 }
 
+static double ui_ease_out(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static gboolean ui_preview_tick(gpointer data) {
+    AtxUi *ui = data;
+    if (!ui || ui->destroying) return G_SOURCE_REMOVE;
+    gint64 now = g_get_monotonic_time();
+    double dt = (double)(now - ui->preview_anim_last) / 1e6;
+    ui->preview_anim_last = now;
+    if (dt < 0.0 || dt > 0.12) dt = 0.03;
+    if (ui->preview_loading) {
+        ui->preview_phase += dt * 4.2;
+        if (ui->preview_phase > 6.283185307) ui->preview_phase -= 6.283185307;
+    }
+    if (ui->preview_anim < 1.0) {
+        ui->preview_anim += dt / 0.18;
+        if (ui->preview_anim > 1.0) ui->preview_anim = 1.0;
+    }
+    if (ui->preview_image) gtk_widget_queue_draw(ui->preview_image);
+    if (!ui->preview_loading && ui->preview_anim >= 1.0) {
+        ui->preview_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void ui_preview_timer_stop(AtxUi *ui) {
+    if (ui && ui->preview_timer) {
+        g_source_remove(ui->preview_timer);
+        ui->preview_timer = 0;
+    }
+}
+
+static void ui_preview_timer_sync(AtxUi *ui) {
+    if (!ui) return;
+    if (ui->preview_timer) return;
+    ui->preview_anim_last = g_get_monotonic_time();
+    ui->preview_timer = g_timeout_add(16, ui_preview_tick, ui);
+}
+
 static void ui_preview_reset(AtxUi *ui) {
     if (!ui) return;
+    ui->preview_gen++;
+    ui_preview_timer_stop(ui);
+    ui->preview_loading = false;
+    ui->preview_anim = 1.0;
+    ui->preview_phase = 0.0;
     g_clear_pointer(&ui->preview_pixbuf, g_object_unref);
     g_clear_pointer(&ui->preview_path, g_free);
     g_clear_pointer(&ui->preview_error, g_free);
@@ -1067,9 +1367,11 @@ static void ui_preview_close(AtxUi *ui) {
     if (ui->preview_revealer)
         gtk_revealer_set_reveal_child(GTK_REVEALER(ui->preview_revealer),
                                       FALSE);
+    ui->fullscreen_gen++;
     if (ui->preview_fullscreen) {
         GtkWidget *fw = ui->preview_fullscreen;
         ui->preview_fullscreen = NULL;
+        ui->preview_fs_area = NULL;
         gtk_widget_destroy(fw);
     }
     ui_preview_reset(ui);
@@ -1103,7 +1405,39 @@ static gboolean ui_preview_draw(GtkWidget *widget, cairo_t *cr,
     ui_lookup_color(widget, "atex_header_color", &fb_bg, &bg);
     cairo_set_source_rgb(cr, bg.red, bg.green, bg.blue);
     cairo_paint(cr);
-    if (ui && ui->preview_pixbuf) {
+    if (ui && ui->preview_loading && !ui->preview_pixbuf) {
+        GdkRGBA fb_accent = {0.25, 0.48, 0.85, 1.0}, accent;
+        ui_lookup_color(widget, "atex_selection_color", &fb_accent, &accent);
+        double cx = w / 2.0;
+        double cy = h / 2.0 - 14.0;
+        cairo_save(cr);
+        cairo_set_line_width(cr, 2.6);
+        GdkRGBA track = accent;
+        track.alpha = 0.16;
+        cairo_set_source_rgba(cr, track.red, track.green, track.blue,
+                              track.alpha);
+        cairo_arc(cr, cx, cy, 13.0, 0.0, 6.283185307);
+        cairo_stroke(cr);
+        cairo_set_source_rgba(cr, accent.red, accent.green, accent.blue, 1.0);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_arc(cr, cx, cy, 13.0, ui->preview_phase,
+                  ui->preview_phase + 1.7);
+        cairo_stroke(cr);
+        cairo_restore(cr);
+        GdkRGBA fb_text = {0.15, 0.16, 0.20, 1.0}, text;
+        ui_lookup_color(widget, "atex_text_color", &fb_text, &text);
+        PangoLayout *layout = pango_cairo_create_layout(cr);
+        PangoFontDescription *fd = pango_font_description_from_string("Sans 9");
+        pango_layout_set_font_description(layout, fd);
+        pango_font_description_free(fd);
+        pango_layout_set_text(layout, "Loading preview\xe2\x80\xa6", -1);
+        PangoRectangle logical;
+        pango_layout_get_pixel_extents(layout, NULL, &logical);
+        cairo_set_source_rgba(cr, text.red, text.green, text.blue, 0.65);
+        cairo_move_to(cr, cx - logical.width / 2.0, cy + 26.0);
+        pango_cairo_show_layout(cr, layout);
+        g_object_unref(layout);
+    } else if (ui && ui->preview_pixbuf) {
         GdkPixbuf *pb = ui->preview_pixbuf;
         int pw = gdk_pixbuf_get_width(pb);
         int ph = gdk_pixbuf_get_height(pb);
@@ -1121,10 +1455,11 @@ static gboolean ui_preview_draw(GtkWidget *widget, cairo_t *cr,
             cairo_scale(cr, scale, scale);
             gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
             cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
-            cairo_paint(cr);
+            double alpha = ui_ease_out(ui->preview_anim);
+            cairo_paint_with_alpha(cr, alpha);
             cairo_restore(cr);
         }
-        if (ui->preview_hover) {
+        if (ui->preview_hover && ui_ease_out(ui->preview_anim) > 0.98) {
             int bx, by, bw, bh;
             if (ui_preview_fs_rect(ui, &bx, &by, &bw, &bh)) {
                 GdkRGBA fb_menu = {0.98, 0.98, 0.99, 1.0}, menu;
@@ -1281,7 +1616,62 @@ static gboolean ui_fullscreen_key(GtkWidget *widget, GdkEventKey *ev,
 static void ui_fullscreen_destroy(GtkWidget *widget, gpointer data) {
     (void)widget;
     AtxUi *ui = data;
-    if (ui) ui->preview_fullscreen = NULL;
+    if (ui) {
+        ui->preview_fullscreen = NULL;
+        ui->preview_fs_area = NULL;
+        ui->fullscreen_gen++;
+    }
+}
+
+typedef struct {
+    char *path;
+    int width;
+    int height;
+    AtxUi *ui;
+    guint gen;
+} UiFsJob;
+
+static void ui_fs_job_free(gpointer ptr) {
+    UiFsJob *job = ptr;
+    if (!job) return;
+    g_free(job->path);
+    g_free(job);
+}
+
+static void ui_fullscreen_decode_thread(GTask *task, gpointer source,
+                                        gpointer data, GCancellable *cancellable) {
+    (void)source;
+    (void)cancellable;
+    UiFsJob *job = data;
+    GdkPixbuf *pb = NULL;
+    struct stat st;
+    if (job && job->path && stat(job->path, &st) == 0 &&
+        (uint64_t)st.st_size <= UI_PREVIEW_MAX_FILE) {
+        GError *err = NULL;
+        pb = gdk_pixbuf_new_from_file_at_scale(job->path, job->width,
+                                               job->height, TRUE, &err);
+        if (err) g_error_free(err);
+    }
+    g_task_return_pointer(task, pb, (GDestroyNotify)g_object_unref);
+}
+
+static void ui_fullscreen_decode_done(GObject *source, GAsyncResult *res,
+                                      gpointer data) {
+    (void)source;
+    (void)data;
+    GTask *task = G_TASK(res);
+    UiFsJob *job = g_task_get_task_data(task);
+    AtxUi *ui = job ? job->ui : NULL;
+    guint gen = job ? job->gen : 0;
+    GdkPixbuf *pb = g_task_propagate_pointer(task, NULL);
+    if (pb && ui && !ui->destroying && gen == ui->fullscreen_gen &&
+        ui->preview_fs_area) {
+        g_object_set_data_full(G_OBJECT(ui->preview_fs_area),
+                               "atx-fullscreen-pixbuf", pb, g_object_unref);
+        gtk_widget_queue_draw(ui->preview_fs_area);
+    } else if (pb) {
+        g_object_unref(pb);
+    }
 }
 
 static void ui_preview_fullscreen_clicked(GtkButton *btn, gpointer data) {
@@ -1300,21 +1690,9 @@ static void ui_preview_fullscreen_clicked(GtkButton *btn, gpointer data) {
     if (mon) gdk_monitor_get_geometry(mon, &geom);
     int sw = geom.width > 0 ? geom.width : 1920;
     int sh = geom.height > 0 ? geom.height : 1080;
-    GdkPixbuf *pb = NULL;
-    struct stat st;
-    if (stat(ui->preview_path, &st) == 0 &&
-        (uint64_t)st.st_size <= UI_PREVIEW_MAX_FILE) {
-        GError *err = NULL;
-        pb = gdk_pixbuf_new_from_file_at_scale(ui->preview_path, sw, sh, TRUE,
-                                               &err);
-        if (err) g_error_free(err);
-    }
-    if (!pb && ui->preview_pixbuf) pb = g_object_ref(ui->preview_pixbuf);
-    if (!pb) {
-        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
-                        "Cannot open this image in fullscreen.");
-        return;
-    }
+    GdkPixbuf *initial = ui->preview_pixbuf
+                             ? g_object_ref(ui->preview_pixbuf)
+                             : NULL;
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "ATEX Image Preview");
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(ui->window));
@@ -1328,8 +1706,9 @@ static void ui_preview_fullscreen_clicked(GtkButton *btn, gpointer data) {
     GtkWidget *area = gtk_drawing_area_new();
     gtk_widget_set_hexpand(area, TRUE);
     gtk_widget_set_vexpand(area, TRUE);
-    g_object_set_data_full(G_OBJECT(area), "atx-fullscreen-pixbuf", pb,
-                           g_object_unref);
+    if (initial)
+        g_object_set_data_full(G_OBJECT(area), "atx-fullscreen-pixbuf",
+                               initial, g_object_unref);
     g_signal_connect(area, "draw", G_CALLBACK(ui_fullscreen_draw), NULL);
     gtk_container_add(GTK_CONTAINER(overlay), area);
     GtkWidget *exit_btn = gtk_button_new_with_label("Exit fullscreen (Esc)");
@@ -1347,11 +1726,24 @@ static void ui_preview_fullscreen_clicked(GtkButton *btn, gpointer data) {
                      ui);
     g_signal_connect(win, "destroy", G_CALLBACK(ui_fullscreen_destroy), ui);
     ui->preview_fullscreen = win;
+    ui->preview_fs_area = area;
     gtk_widget_show_all(win);
     gtk_window_resize(GTK_WINDOW(win), sw, sh);
     gtk_window_move(GTK_WINDOW(win), geom.x, geom.y);
     gtk_window_fullscreen(GTK_WINDOW(win));
     gtk_window_present(GTK_WINDOW(win));
+
+    guint fsgen = ++ui->fullscreen_gen;
+    UiFsJob *job = g_new0(UiFsJob, 1);
+    job->path = g_strdup(ui->preview_path);
+    job->width = sw;
+    job->height = sh;
+    job->ui = ui;
+    job->gen = fsgen;
+    GTask *task = g_task_new(NULL, NULL, ui_fullscreen_decode_done, NULL);
+    g_task_set_task_data(task, job, ui_fs_job_free);
+    g_task_run_in_thread(task, ui_fullscreen_decode_thread);
+    g_object_unref(task);
 }
 
 static gboolean ui_preview_button(GtkWidget *widget, GdkEventButton *ev,
@@ -1396,61 +1788,125 @@ static void ui_preview_add_row(GtkWidget *grid, int row, const char *key,
     gtk_widget_show(v);
 }
 
-static void ui_preview_open(AtxUi *ui, const char *path) {
-    if (!ui || !path || !ui->preview_revealer || !ui->preview_image) return;
-    ui_preview_reset(ui);
-    ui->preview_path = g_strdup(path);
-    char *base = g_path_get_basename(path);
-    if (ui->preview_title)
-        gtk_label_set_text(GTK_LABEL(ui->preview_title),
-                           (base && base[0]) ? base : "Preview");
-    if (ui->preview_panel) gtk_widget_set_tooltip_text(ui->preview_panel, path);
+typedef struct {
+    guint gen;
+    char *path;
+    GdkPixbuf *pixbuf;
+    char *error;
+    char *fmt_desc;
+    int ow;
+    int oh;
+    bool have_st;
+    struct stat st;
+} UiPreviewResult;
+
+typedef struct {
+    guint gen;
+    char *path;
+} UiPreviewJob;
+
+static void ui_preview_job_free(gpointer ptr) {
+    UiPreviewJob *job = ptr;
+    if (!job) return;
+    g_free(job->path);
+    g_free(job);
+}
+
+static void ui_preview_result_free(gpointer ptr) {
+    UiPreviewResult *r = ptr;
+    if (!r) return;
+    g_clear_pointer(&r->pixbuf, g_object_unref);
+    g_free(r->path);
+    g_free(r->error);
+    g_free(r->fmt_desc);
+    g_free(r);
+}
+
+static void ui_preview_thread(GTask *task, gpointer source, gpointer data,
+                              GCancellable *cancellable) {
+    (void)source;
+    (void)cancellable;
+    UiPreviewJob *job = data;
+    UiPreviewResult *r = g_new0(UiPreviewResult, 1);
+    r->gen = job ? job->gen : 0;
+    r->path = (job && job->path) ? g_strdup(job->path) : NULL;
+    const char *path = r->path;
+    if (!path) {
+        r->error = g_strdup("No image selected");
+        g_task_return_pointer(task, r, ui_preview_result_free);
+        return;
+    }
     struct stat st;
     memset(&st, 0, sizeof st);
-    bool have_st = stat(path, &st) == 0;
+    r->have_st = stat(path, &st) == 0;
     int ow = 0, oh = 0;
     GdkPixbufFormat *fmt = gdk_pixbuf_get_file_info(path, &ow, &oh);
-    char *fmt_desc = fmt ? gdk_pixbuf_format_get_description(fmt) : NULL;
+    r->fmt_desc = fmt ? gdk_pixbuf_format_get_description(fmt) : NULL;
     bool too_big =
-        have_st && (uint64_t)st.st_size > (uint64_t)UI_PREVIEW_MAX_FILE;
+        r->have_st && (uint64_t)st.st_size > (uint64_t)UI_PREVIEW_MAX_FILE;
     if (too_big) {
-        ui->preview_error = g_strdup("Image is too large to preview");
+        r->error = g_strdup("Image is too large to preview");
     } else {
         GError *err = NULL;
         GdkPixbuf *pb =
             gdk_pixbuf_new_from_file_at_scale(path, 900, 900, TRUE, &err);
         if (!pb) {
-            ui->preview_error = g_strdup_printf(
+            r->error = g_strdup_printf(
                 "Cannot preview image%s%s",
                 (err && err->message) ? ": " : "",
                 (err && err->message) ? err->message : "");
             if (err) g_error_free(err);
         } else {
-            ui->preview_pixbuf = pb;
+            r->pixbuf = pb;
             if (ow <= 0) ow = gdk_pixbuf_get_width(pb);
             if (oh <= 0) oh = gdk_pixbuf_get_height(pb);
         }
     }
-    ui->preview_orig_w = ow;
-    ui->preview_orig_h = oh;
+    r->ow = ow;
+    r->oh = oh;
+    r->st = st;
+    g_task_return_pointer(task, r, ui_preview_result_free);
+}
+
+static void ui_preview_decode_done(GObject *source, GAsyncResult *res,
+                                   gpointer data) {
+    (void)source;
+    AtxUi *ui = data;
+    UiPreviewResult *r = g_task_propagate_pointer(G_TASK(res), NULL);
+    if (!r) return;
+    if (!ui || ui->destroying || r->gen != ui->preview_gen) {
+        ui_preview_result_free(r);
+        return;
+    }
+    ui->preview_loading = false;
+    ui->preview_pixbuf = r->pixbuf;
+    r->pixbuf = NULL;
+    ui->preview_error = r->error;
+    r->error = NULL;
+    ui->preview_orig_w = r->ow;
+    ui->preview_orig_h = r->oh;
+    ui->preview_anim = 0.0;
+    ui_preview_timer_sync(ui);
 
     GtkWidget *grid = ui->preview_meta_grid;
-    if (grid) {
+    char *base = r->path ? g_path_get_basename(r->path) : NULL;
+    const char *path = r->path;
+    if (grid && path) {
         int row = 0;
-        if (base && base[0])
-            ui_preview_add_row(grid, row++, "Name", base);
-        if (have_st) {
+        if (base && base[0]) ui_preview_add_row(grid, row++, "Name", base);
+        if (r->have_st) {
             char type[96];
-            atx_entry_type_label(path, atx_entry_kind_from_mode(st.st_mode),
+            atx_entry_type_label(path, atx_entry_kind_from_mode(r->st.st_mode),
                                  true, type, sizeof type);
             ui_preview_add_row(grid, row++, "Type", type);
         }
-        if (fmt_desc && fmt_desc[0])
-            ui_preview_add_row(grid, row++, "Format", fmt_desc);
-        if (ow > 0 && oh > 0) {
-            double mp = ((double)ow * (double)oh) / 1000000.0;
+        if (r->fmt_desc && r->fmt_desc[0])
+            ui_preview_add_row(grid, row++, "Format", r->fmt_desc);
+        if (r->ow > 0 && r->oh > 0) {
+            double mp = ((double)r->ow * (double)r->oh) / 1000000.0;
             char dim[96];
-            snprintf(dim, sizeof dim, "%d \xC3\x97 %d (%.1f MP)", ow, oh, mp);
+            snprintf(dim, sizeof dim, "%d \xC3\x97 %d (%.1f MP)", r->ow,
+                     r->oh, mp);
             ui_preview_add_row(grid, row++, "Dimensions", dim);
         } else {
             ui_preview_add_row(grid, row++, "Dimensions", "Unknown");
@@ -1467,20 +1923,20 @@ static void ui_preview_open(AtxUi *ui, const char *path) {
             snprintf(cbuf, sizeof cbuf, "%s (%d-bit)", color, nch * 8);
             ui_preview_add_row(grid, row++, "Colour", cbuf);
         }
-        if (have_st && !S_ISDIR(st.st_mode)) {
-            uint64_t bytes = (uint64_t)st.st_size;
+        if (r->have_st && !S_ISDIR(r->st.st_mode)) {
+            uint64_t bytes = (uint64_t)r->st.st_size;
             char human[48], exact[64], sz[160];
             ui_format_size(bytes, human, sizeof human);
             ui_format_bytes_exact(bytes, exact, sizeof exact);
             snprintf(sz, sizeof sz, "%s (%s)", human, exact);
             ui_preview_add_row(grid, row++, "Size", sz);
         }
-        if (have_st) {
+        if (r->have_st) {
             char modified[64] = "", accessed[64] = "";
             struct tm tm;
-            if (localtime_r(&st.st_mtime, &tm))
+            if (localtime_r(&r->st.st_mtime, &tm))
                 strftime(modified, sizeof modified, "%Y-%m-%d %H:%M:%S", &tm);
-            if (localtime_r(&st.st_atime, &tm))
+            if (localtime_r(&r->st.st_atime, &tm))
                 strftime(accessed, sizeof accessed, "%Y-%m-%d %H:%M:%S", &tm);
             if (modified[0])
                 ui_preview_add_row(grid, row++, "Modified", modified);
@@ -1493,10 +1949,36 @@ static void ui_preview_open(AtxUi *ui, const char *path) {
             }
         }
     }
-    g_free(fmt_desc);
     g_free(base);
+    ui_preview_result_free(r);
+    if (ui->preview_image) gtk_widget_queue_draw(ui->preview_image);
+}
+
+static void ui_preview_open(AtxUi *ui, const char *path) {
+    if (!ui || !path || !ui->preview_revealer || !ui->preview_image) return;
+    ui_preview_reset(ui);
+    ui->preview_path = g_strdup(path);
+    char *base = g_path_get_basename(path);
+    if (ui->preview_title)
+        gtk_label_set_text(GTK_LABEL(ui->preview_title),
+                           (base && base[0]) ? base : "Preview");
+    g_free(base);
+    if (ui->preview_panel) gtk_widget_set_tooltip_text(ui->preview_panel, path);
+    ui->preview_loading = true;
+    ui->preview_phase = 0.0;
+    ui->preview_anim = 1.0;
+    ui->preview_gen++;
+    guint gen = ui->preview_gen;
+    ui_preview_timer_sync(ui);
     gtk_widget_queue_draw(ui->preview_image);
     gtk_revealer_set_reveal_child(GTK_REVEALER(ui->preview_revealer), TRUE);
+    UiPreviewJob *job = g_new0(UiPreviewJob, 1);
+    job->gen = gen;
+    job->path = g_strdup(path);
+    GTask *task = g_task_new(NULL, NULL, ui_preview_decode_done, ui);
+    g_task_set_task_data(task, job, ui_preview_job_free);
+    g_task_run_in_thread(task, ui_preview_thread);
+    g_object_unref(task);
 }
 
 static void ui_build_preview(AtxUi *ui) {
@@ -5596,7 +6078,11 @@ static void ui_reload_css(const AtxUi *ui) {
         "window.atex-fullscreen, window.atex-fullscreen.background { background-color: #000000; }\n"
         ".atex-fullscreen-exit { padding: 6px 12px; background-image: none; background-color: alpha(#000000, 0.65); color: #ffffff; border: 1px solid alpha(#ffffff, 0.35); border-radius: 8px; box-shadow: none; text-shadow: none; }\n"
         ".atex-fullscreen-exit:hover { background-color: alpha(#ffffff, 0.22); }\n"
-        ".atex-fullscreen-exit label { color: #ffffff; }\n",
+        ".atex-fullscreen-exit label { color: #ffffff; }\n"
+        "button, menubutton > button, row, menuitem, scrollbar slider { transition: background-color 130ms ease-out, color 130ms ease-out, border-color 130ms ease-out, box-shadow 130ms ease-out; }\n"
+        ".atex-cmdbar button:active, .atex-navrow button:active { box-shadow: inset 0 1px 2px alpha(#000000, 0.18); }\n"
+        ".atex-status spinner { color: @atex_accent_color; }\n"
+        ".atex-tab button, .atex-preview-header button, .atex-fullscreen-exit { transition: background-color 130ms ease-out, color 130ms ease-out, box-shadow 130ms ease-out; }\n",
         bar_bg, bar_bg, bar_bg);
     if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
         g_string_append(
@@ -5722,7 +6208,8 @@ static void ui_build_window(AtxUi *ui) {
     }
     gtk_window_set_default_size(GTK_WINDOW(ui->window), 1160, 740);
     gtk_window_set_title(GTK_WINDOW(ui->window), "ATEX");
-    g_signal_connect(ui->window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(ui->window, "destroy",
+                     G_CALLBACK(ui_on_window_destroy), ui);
     g_signal_connect(ui->window, "key-press-event", G_CALLBACK(ui_key_press), ui);
     g_signal_connect(ui->window, "focus-in-event",
                      G_CALLBACK(ui_window_focus_in), ui);
@@ -6022,6 +6509,12 @@ static void ui_build_window(AtxUi *ui) {
     gtk_label_set_ellipsize(GTK_LABEL(ui->status_right), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(ui->status_right),
                                 "dim-label");
+    ui->status_spinner = gtk_spinner_new();
+    gtk_widget_set_no_show_all(ui->status_spinner, TRUE);
+    gtk_widget_set_visible(ui->status_spinner, FALSE);
+    gtk_widget_set_size_request(ui->status_spinner, 16, 16);
+    gtk_widget_set_tooltip_text(ui->status_spinner, "Loading folder");
+    gtk_box_pack_start(GTK_BOX(status), ui->status_spinner, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), ui->status_left, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status), ui->status_right, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(vbox), status, FALSE, FALSE, 0);
@@ -6039,21 +6532,60 @@ static void ui_build_window(AtxUi *ui) {
 }
 
 
-static void ui_cleanup(AtxUi *ui) {
-    if (!ui || ui->destroying) return;
+static void ui_runtime_stop(AtxUi *ui) {
+    if (!ui) return;
     ui->destroying = true;
+    ui->scan_gen++;
+    ui->preview_gen++;
+    ui->fullscreen_gen++;
+    if (ui->status_idle) {
+        g_source_remove(ui->status_idle);
+        ui->status_idle = 0;
+    }
+    if (ui->sb_idle) {
+        g_source_remove(ui->sb_idle);
+        ui->sb_idle = 0;
+    }
+    ui_preview_timer_stop(ui);
     ui_watch_stop(ui);
-    ui_clear_clipboard(ui);
     if (ui->preview_fullscreen) {
         GtkWidget *fw = ui->preview_fullscreen;
         ui->preview_fullscreen = NULL;
+        ui->preview_fs_area = NULL;
         gtk_widget_destroy(fw);
     }
+    ui->preview_image = NULL;
+    ui->preview_meta_grid = NULL;
+    ui->preview_title = NULL;
+    ui->preview_revealer = NULL;
+    ui->preview_panel = NULL;
+    ui->status_spinner = NULL;
+    ui->status_left = NULL;
+    ui->status_right = NULL;
+    ui->view = NULL;
+    ui->window = NULL;
+    ui->search_entry = NULL;
+    ui->content_overlay = NULL;
+}
+
+static gboolean ui_on_window_destroy(GtkWidget *widget, gpointer data) {
+    (void)widget;
+    AtxUi *ui = data;
+    ui_runtime_stop(ui);
+    gtk_main_quit();
+    return FALSE;
+}
+
+static void ui_cleanup(AtxUi *ui) {
+    if (!ui) return;
+    ui_runtime_stop(ui);
+    ui_clear_clipboard(ui);
     g_clear_pointer(&ui->preview_pixbuf, g_object_unref);
     g_clear_pointer(&ui->preview_path, g_free);
     g_clear_pointer(&ui->preview_error, g_free);
     g_clear_object(&ui->preview_hand_cursor);
     g_clear_pointer(&ui->ctx_target, g_free);
+    g_clear_pointer(&ui->pending_select_path, g_free);
     atx_pin_free(&ui->pins);
     atx_fav_free(&ui->fav);
     atx_recent_free(&ui->recent);
@@ -6150,6 +6682,6 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
     gtk_widget_grab_focus(ui->view);
     gtk_main();
     /* Cleanup after main loop exits; window already destroyed. */
-    if (!ui->destroying) ui_cleanup(ui);
+    ui_cleanup(ui);
     return 0;
 }

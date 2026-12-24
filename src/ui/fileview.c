@@ -96,6 +96,16 @@ struct _AtxFileView {
     bool dragging;
     double press_x, press_y;
     char *drag_path;
+
+    /* Async loading / empty-state message and short content fade-in. */
+    bool loading;
+    double loading_phase;
+    gint64 loading_last;
+    guint load_timer;
+    char *empty_message;
+    double appear_a;
+    gint64 appear_last;
+    guint appear_timer;
 };
 
 enum {
@@ -145,6 +155,7 @@ static int view_cell_h(const AtxFileView *v) {
 
 static void view_update_layout(AtxFileView *v, bool redraw);
 static void view_update_header(AtxFileView *v);
+static void view_sync_loading_timer(AtxFileView *v);
 
 static char view_mime_path[] = "application/x-atex-path";
 static char view_mime_text[] = "text/plain;charset=utf-8";
@@ -864,6 +875,77 @@ static void draw_text(AtxFileView *v, cairo_t *cr, const char *text, double x,
     pango_cairo_show_layout(cr, v->layout);
 }
 
+static double view_ease_out(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;
+}
+
+static gboolean view_loading_tick(gpointer data) {
+    AtxFileView *v = data;
+    gint64 now = g_get_monotonic_time();
+    double dt = (double)(now - v->loading_last) / 1e6;
+    v->loading_last = now;
+    if (dt < 0.0 || dt > 0.12) dt = 0.03;
+    v->loading_phase += dt * 4.2;
+    if (v->loading_phase > 6.283185307) v->loading_phase -= 6.283185307;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    if (!v->loading) {
+        v->load_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void view_loading_timer_stop(AtxFileView *v) {
+    if (v->load_timer) {
+        g_source_remove(v->load_timer);
+        v->load_timer = 0;
+    }
+}
+
+static void view_sync_loading_timer(AtxFileView *v) {
+    if (v->loading) {
+        if (!v->load_timer) {
+            v->loading_last = g_get_monotonic_time();
+            v->load_timer = g_timeout_add(33, view_loading_tick, v);
+        }
+    } else {
+        view_loading_timer_stop(v);
+    }
+}
+
+static gboolean view_appear_tick(gpointer data) {
+    AtxFileView *v = data;
+    gint64 now = g_get_monotonic_time();
+    double dt = (double)(now - v->appear_last) / 1e6;
+    v->appear_last = now;
+    if (dt < 0.0 || dt > 0.1) dt = 0.016;
+    v->appear_a += dt / 0.14;
+    if (v->appear_a > 1.0) v->appear_a = 1.0;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    if (v->appear_a >= 1.0) {
+        v->appear_timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void view_appear_timer_stop(AtxFileView *v) {
+    if (v->appear_timer) {
+        g_source_remove(v->appear_timer);
+        v->appear_timer = 0;
+    }
+}
+
+static void view_appear_kick(AtxFileView *v) {
+    v->appear_a = 0.0;
+    v->appear_last = g_get_monotonic_time();
+    if (!v->appear_timer)
+        v->appear_timer = g_timeout_add(16, view_appear_tick, v);
+}
+
 static void view_hover_timer_stop(AtxFileView *v) {
     if (v->hover_timer) {
         g_source_remove(v->hover_timer);
@@ -1186,22 +1268,46 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
     set_source_rgba(cr, &base);
     cairo_paint(cr);
 
-    if (view_is_quick_tiles(v)) view_draw_quick_header(v, cr, &text);
-
     if (v->nvis == 0) {
-        const char *msg = (v->filter && v->filter[0])
-                              ? "No matching items"
-                              : (view_is_quick_tiles(v)
-                                     ? "No pinned folders — right-click a main folder in the sidebar to pin it"
-                                     : "This folder is empty");
-        GdkRGBA dim = text;
-        dim.alpha = 0.55;
-        int ey = view_is_quick_tiles(v) ? qa_header_h(v) + 6 : 24;
-        draw_text(v, cr, msg, 24, ey, width - 48, &dim, false);
-        if (view_is_quick_tiles(v))
-            view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
+        if (v->loading) {
+            int cy = height > 160 ? height / 2 - 24 : 62;
+            double cx = width / 2.0;
+            cairo_save(cr);
+            cairo_set_line_width(cr, 2.6);
+            GdkRGBA track = sel_bg;
+            track.alpha = 0.16;
+            set_source_rgba(cr, &track);
+            cairo_arc(cr, cx, cy, 13.0, 0.0, 6.283185307);
+            cairo_stroke(cr);
+            set_source_rgba(cr, &sel_bg);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_arc(cr, cx, cy, 13.0, v->loading_phase,
+                      v->loading_phase + 1.7);
+            cairo_stroke(cr);
+            cairo_restore(cr);
+            GdkRGBA dim = text;
+            dim.alpha = 0.65;
+            draw_text(v, cr, "Loading folder\xe2\x80\xa6", 24, cy + 24,
+                      width - 48, &dim, true);
+        } else {
+            const char *msg = (v->empty_message && v->empty_message[0])
+                                  ? v->empty_message
+                                  : ((v->filter && v->filter[0])
+                                         ? "No matching items"
+                                         : (view_is_quick_tiles(v)
+                                                ? "No pinned folders — right-click a main folder in the sidebar to pin it"
+                                                : "This folder is empty"));
+            GdkRGBA dim = text;
+            dim.alpha = 0.58;
+            int ey = view_is_quick_tiles(v) ? qa_header_h(v) + 6 : 28;
+            draw_text(v, cr, msg, 24, ey, width - 48, &dim, false);
+            if (view_is_quick_tiles(v))
+                view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
+        }
         return TRUE;
     }
+
+    if (view_is_quick_tiles(v)) view_draw_quick_header(v, cr, &text);
 
     /* Fading-out hover card from the previous cell (if any). */
     if (v->hover_prev_valid && v->hover_prev_a > 0.0) {
@@ -1229,7 +1335,6 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 size_t vi = (size_t)r * (size_t)cols + (size_t)c;
                 if (vi >= v->nvis) break;
                 AtxEntry *e = &v->listing.entries[v->visible[vi]];
-                atx_entry_ensure_kind(&v->listing, e);
                 int cx = c * tw;
                 int cy = hh + (int)r * th;
                 bool sel = name_is_selected(v, e->name);
@@ -1275,6 +1380,12 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
             }
         }
         view_draw_quick_sections(v, cr, width, &text, &sel_bg, &sel_fg);
+        if (v->appear_a < 1.0) {
+            GdkRGBA veil = base;
+            veil.alpha = (1.0 - view_ease_out(v->appear_a)) * 0.72;
+            set_source_rgba(cr, &veil);
+            cairo_paint(cr);
+        }
         return TRUE;
     }
 
@@ -1291,7 +1402,6 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 size_t vi = (size_t)r * (size_t)cols + (size_t)c;
                 if (vi >= v->nvis) break;
                 AtxEntry *e = &v->listing.entries[v->visible[vi]];
-                atx_entry_ensure_kind(&v->listing, e);
                 int cx = c * cw;
                 int cy = (int)r * ch;
                 bool sel = name_is_selected(v, e->name);
@@ -1332,6 +1442,12 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 }
             }
         }
+        if (v->appear_a < 1.0) {
+            GdkRGBA veil = base;
+            veil.alpha = (1.0 - view_ease_out(v->appear_a)) * 0.72;
+            set_source_rgba(cr, &veil);
+            cairo_paint(cr);
+        }
         return TRUE;
     }
 
@@ -1344,8 +1460,6 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
     view_columns(v, width, &name_w, &mod_x, &type_x, &size_x);
     for (long i = first; i <= last; i++) {
         AtxEntry *e = &v->listing.entries[v->visible[i]];
-        atx_entry_ensure_kind(&v->listing, e);
-        atx_entry_ensure_stat(&v->listing, e);
         int y = (int)i * row_h;
         bool sel = name_is_selected(v, e->name);
         if (!sel && i == v->hover_idx && v->hover_a > 0.0) {
@@ -1356,6 +1470,11 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
         if (sel) {
             set_source_rgba(cr, &sel_bg);
             rounded_rect(cr, 4, y + 2, width - 8, row_h - 4, 7.0);
+            cairo_fill(cr);
+            GdkRGBA bar = sel_fg;
+            bar.alpha = 0.55;
+            set_source_rgba(cr, &bar);
+            rounded_rect(cr, 6, y + 5, 3, row_h - 10, 1.5);
             cairo_fill(cr);
         }
         int isize = v->density == ATX_DENSITY_COMFORTABLE ? 20 : 16;
@@ -1388,6 +1507,12 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                       false);
         }
         g_free(nm);
+    }
+    if (v->appear_a < 1.0) {
+        GdkRGBA veil = base;
+        veil.alpha = (1.0 - view_ease_out(v->appear_a)) * 0.72;
+        set_source_rgba(cr, &veil);
+        cairo_paint(cr);
     }
     (void)height;
     return TRUE;
@@ -2039,6 +2164,9 @@ void atx_file_view_set_listing(AtxFileView *v, AtxDirListing *listing) {
         if (listing) atx_dir_listing_free(listing);
         return;
     }
+    bool same_path = v->has_listing && listing && v->listing.path &&
+                     listing->path &&
+                     strcmp(v->listing.path, listing->path) == 0;
     view_rename_hide(v);
     view_hover_reset(v);
     v->extra_hover_section = -1;
@@ -2050,6 +2178,8 @@ void atx_file_view_set_listing(AtxFileView *v, AtxDirListing *listing) {
     v->has_listing = false;
     g_clear_pointer(&v->listing_path, g_free);
     if (!listing) {
+        v->loading = false;
+        view_sync_loading_timer(v);
         rebuild_visible(v);
         gtk_widget_queue_draw(v->canvas);
         view_update_layout(v, true);
@@ -2059,13 +2189,105 @@ void atx_file_view_set_listing(AtxFileView *v, AtxDirListing *listing) {
     memset(listing, 0, sizeof *listing);
     v->has_listing = true;
     v->listing_path = g_strdup(v->listing.path);
+    v->loading = false;
+    view_sync_loading_timer(v);
+    g_clear_pointer(&v->empty_message, g_free);
     rebuild_visible(v);
     prune_selection(v);
     gtk_adjustment_set_value(
         gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scrolled)),
         0);
     view_update_layout(v, true);
+    if (!same_path) view_appear_kick(v);
     g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+void atx_file_view_set_loading(AtxFileView *v, bool loading) {
+    if (!v) return;
+    if (v->loading == loading) return;
+    v->loading = loading;
+    if (loading) {
+        v->loading_phase = 0.0;
+        view_hover_reset(v);
+    }
+    view_sync_loading_timer(v);
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
+bool atx_file_view_is_loading(AtxFileView *v) {
+    return v && v->loading;
+}
+
+void atx_file_view_set_empty_message(AtxFileView *v, const char *message) {
+    if (!v) return;
+    g_clear_pointer(&v->empty_message, g_free);
+    if (message && message[0]) v->empty_message = g_strdup(message);
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
+bool atx_file_view_apply_stats(AtxFileView *v, const AtxDirListing *stats) {
+    if (!v || !stats || !v->has_listing || !v->listing.path ||
+        !stats->path || stats->count != v->listing.count ||
+        strcmp(v->listing.path, stats->path) != 0)
+        return false;
+    bool changed = false;
+    for (size_t i = 0; i < stats->count; i++) {
+        const AtxEntry *src = &stats->entries[i];
+        AtxEntry *dst = &v->listing.entries[i];
+        if (!src->stat_loaded) continue;
+        dst->stat_loaded = src->stat_loaded;
+        dst->stat_ok = src->stat_ok;
+        dst->size = src->size;
+        dst->mtime_sec = src->mtime_sec;
+        dst->mtime_nsec = src->mtime_nsec;
+        dst->mode = src->mode;
+        dst->ino = src->ino;
+        dst->dev = src->dev;
+        dst->nlink = src->nlink;
+        dst->uid = src->uid;
+        dst->gid = src->gid;
+        if (!dst->kind_known && src->kind_known) {
+            dst->kind = src->kind;
+            dst->kind_known = true;
+        }
+        changed = true;
+    }
+    if (changed) {
+        gtk_widget_queue_draw(v->canvas);
+        gtk_widget_queue_draw(v->header);
+        g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+    }
+    return true;
+}
+
+void atx_file_view_listing_updated(AtxFileView *v) {
+    if (!v) return;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    if (v->header) gtk_widget_queue_draw(v->header);
+    g_signal_emit(v, signals[SIG_SELECTION_CHANGED], 0);
+}
+
+void atx_file_view_selection_summary(AtxFileView *v, size_t *count_out,
+                                     uint64_t *bytes_out, bool *complete_out) {
+    size_t count = 0;
+    uint64_t bytes = 0;
+    bool complete = true;
+    if (v && v->has_listing && v->selected) {
+        for (size_t i = 0; i < v->nvis; i++) {
+            const AtxEntry *e = &v->listing.entries[v->visible[i]];
+            if (!name_is_selected(v, e->name)) continue;
+            count++;
+            if (e->kind == ATX_KIND_DIR) continue;
+            if (!e->stat_loaded) {
+                complete = false;
+                continue;
+            }
+            if (e->stat_ok && e->kind == ATX_KIND_FILE) bytes += e->size;
+        }
+    }
+    if (count_out) *count_out = count;
+    if (bytes_out) *bytes_out = bytes;
+    if (complete_out) *complete_out = complete;
 }
 
 const AtxDirListing *atx_file_view_get_listing(AtxFileView *v) {
@@ -2136,9 +2358,11 @@ void atx_file_view_set_view_mode(AtxFileView *v, AtxViewMode mode) {
     if (v->quick_access) mode = ATX_VIEW_GRID;
     view_rename_hide(v);
     view_hover_reset(v);
+    bool changed = v->mode != mode;
     v->mode = mode;
     gtk_widget_set_visible(v->header, mode != ATX_VIEW_GRID);
     view_update_layout(v, true);
+    if (changed && v->has_listing) view_appear_kick(v);
     gtk_widget_queue_draw(v->header);
 }
 
@@ -2295,7 +2519,10 @@ static void atx_file_view_finalize(GObject *obj) {
     g_clear_object(&v->icon_theme);
     g_clear_pointer(&v->rename_old_path, g_free);
     g_clear_pointer(&v->drag_path, g_free);
+    g_clear_pointer(&v->empty_message, g_free);
     view_hover_timer_stop(v);
+    view_loading_timer_stop(v);
+    view_appear_timer_stop(v);
     G_OBJECT_CLASS(atx_file_view_parent_class)->finalize(obj);
 }
 
@@ -2313,6 +2540,11 @@ static void atx_file_view_init(AtxFileView *v) {
     v->extra_sel_idx = -1;
     v->hover_prev_valid = false;
     v->hover_timer = 0;
+    v->loading = false;
+    v->load_timer = 0;
+    v->empty_message = NULL;
+    v->appear_a = 1.0;
+    v->appear_timer = 0;
     v->selected = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     v->layout = gtk_widget_create_pango_layout(GTK_WIDGET(v), NULL);
     v->layout_small = gtk_widget_create_pango_layout(GTK_WIDGET(v), NULL);

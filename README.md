@@ -124,10 +124,22 @@ searches the whole folder. Add, edit or remove a description from any item's
 context menu, up to 160 characters. Descriptions live in
 `$XDG_DATA_HOME/atex/descriptions.tsv` and follow renames, moves and deletes
 made in the UI.
-Metadata is loaded lazily for visible rows only. Directory changes use the
-existing inotify watch on demand; if watching is unavailable the UI says so
-and falls back to manual or focus refresh without polling. Thumbnails stay
-off by default (`thumbnails=false` in config). File-view icons use the
+Folder scans run on a short-lived worker thread, so the window stays
+responsive and shows an animated loading state/status spinner instead of
+freezing on slow or large directories. Listings are installed as soon as names
+and `d_type` are read; size, modified time and any missing kind metadata are
+then filled on a background worker (parallel `fstatat` slices for big folders)
+and applied only if the view is still showing that scan; stale results from
+earlier navigation or refresh are discarded by a generation token. Drawing
+never opens directories or calls `stat`, selection totals come from cached
+listing metadata, status cache writes are deferred and coalesced, and image
+preview/fullscreen decoding happens asynchronously with a fade-in. Lightweight
+transitions (hover highlight fade, view content fade, loading spinner, CSS
+button/sidebar transitions and preview slide-in) stop their timers as soon as
+they finish. Directory changes use the existing inotify watch on demand; if
+watching is unavailable the UI says so and falls back to manual or focus
+refresh without polling. Thumbnails stay off by default
+(`thumbnails=false` in config). File-view icons use the
 colorful Adwaita icon theme (so folders stay blue regardless of the active
 desktop theme) with built-in Cairo fallback glyphs. Folders named Desktop,
 Documents, Downloads, Music, Pictures, Videos, Projects, Public, Templates,
@@ -193,6 +205,7 @@ stable core boundary the GTK3 UI will build on:
 | `renameat2(RENAME_NOREPLACE)` | Conflict-safe installs and trash names | `lstat` check + `rename` |
 | Linux inotify, nonblocking + close-on-exec | On-demand `atex watch`/UI refresh signal | Manual/focus refresh with a clear "watch unavailable" reason; no polling loop |
 | `atfind` filename index bridge | `atex search` when an atfind index exists (NUL-streamed, bounded memory) | Bounded, cancellable direct directory scan |
+| Worker-thread directory scan + background stats | GTK UI navigation, refresh, large directories, preview decode | Synchronous scanner in the headless CLI; UI falls back to showing cached/partial rows while stats load |
 
 Copy and move use temp files/directories next to the target plus atomic
 `rename`; cross-filesystem moves copy durably, then delete the source only
