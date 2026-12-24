@@ -24,6 +24,7 @@ atex --caps
 atex ls [-a] [-l] [--json] [--sort=name|size|type|modified] [--reverse]
         [--no-dirs-first] [PATH]
 atex stat [--json] PATH
+atex places [--json]
 ```
 
 The core provides error handling, lexical path helpers, XDG/ATLAS directory
@@ -56,9 +57,17 @@ Currently all probes report available on this machine.
 Benchmark (`make bench`, 10,000 files): scan+sort (names only) ~9 ms, stat all
 ~8 ms, single sort ~4 ms.
 
-Navigation model, safe file operations, trash, inotify watching, optional
-`atfind` search integration, `status.json`, and the GTK UI follow in later
-milestones.
+The navigation model provides places (Home, XDG user dirs from
+`user-dirs.dirs`, root, Trash, GTK bookmarks with percent-decoding, and local
+mounts from `/proc/self/mounts`), bounded back/forward history, Up, and
+lexical breadcrumb paths. Missing or malformed optional files are skipped;
+they never make startup fail.
+
+CLI exit codes: `0` success, `1` runtime/filesystem error, `2` usage error.
+Errors include the failing path and reason, never a crash.
+
+Safe file operations, trash, inotify watching, optional `atfind` search
+integration, `status.json`, and the GTK UI follow in later milestones.
 
 ## Rules
 

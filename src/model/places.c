@@ -1,0 +1,440 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include "model/places.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define PLACES_FILE_LIMIT (256 * 1024)
+
+const char *atx_place_kind_name(AtxPlaceKind kind) {
+    switch (kind) {
+        case ATX_PLACE_HOME: return "home";
+        case ATX_PLACE_XDG: return "xdg";
+        case ATX_PLACE_ROOT: return "root";
+        case ATX_PLACE_TRASH: return "trash";
+        case ATX_PLACE_BOOKMARK: return "bookmark";
+        case ATX_PLACE_MOUNT: return "mount";
+    }
+    return "unknown";
+}
+
+static char *dup_str(const char *s, AtxError *err) {
+    size_t n = strlen(s) + 1;
+    char *out = malloc(n);
+    if (!out) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    memcpy(out, s, n);
+    return out;
+}
+
+static int has_path(const AtxPlaces *places, const char *path) {
+    for (size_t i = 0; i < places->count; i++) {
+        if (strcmp(places->items[i].path, path) == 0) return 1;
+    }
+    return 0;
+}
+
+static int add_place(AtxPlaces *places, const char *label, const char *path,
+                     AtxPlaceKind kind, AtxError *err) {
+    if (!label || !label[0] || !path || !path[0]) {
+        atx_error_set(err, ATX_ERR_INVALID, "invalid place");
+        return -1;
+    }
+    if (has_path(places, path)) return 0;
+    AtxPlace *n = realloc(places->items,
+                          (places->count + 1) * sizeof *places->items);
+    if (!n) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return -1;
+    }
+    places->items = n;
+    AtxPlace *p = &places->items[places->count];
+    p->label = dup_str(label, err);
+    if (!p->label) return -1;
+    p->path = dup_str(path, err);
+    if (!p->path) {
+        free(p->label);
+        p->label = NULL;
+        return -1;
+    }
+    p->kind = kind;
+    places->count++;
+    return 0;
+}
+
+/* Read a small regular file into a NUL-terminated heap buffer. Returns NULL
+ * without setting err for missing/unreadable/oversized files (they are
+ * optional); only allocation failure sets an error. */
+static char *read_optional_file(const char *path, AtxError *err) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size > PLACES_FILE_LIMIT) {
+        close(fd);
+        return NULL;
+    }
+    size_t size = (size_t)st.st_size;
+    char *buf = malloc(size + 1);
+    if (!buf) {
+        close(fd);
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, buf + got, size - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            free(buf);
+            return NULL;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[got] = '\0';
+    return buf;
+}
+
+static int path_is_dir(const char *path) {
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    return s;
+}
+
+static int hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Decode %XX in a URI path. */
+static char *percent_decode(const char *s, AtxError *err) {
+    size_t n = strlen(s);
+    char *out = malloc(n + 1);
+    if (!out) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '%' && i + 2 < n) {
+            int a = hex_val((unsigned char)s[i + 1]);
+            int b = hex_val((unsigned char)s[i + 2]);
+            if (a >= 0 && b >= 0) {
+                char c = (char)((a << 4) | b);
+                if (c == '\0') {
+                    /* Malicious/odd bookmark entry: skip it, not a fatal error. */
+                    free(out);
+                    return NULL;
+                }
+                out[j++] = c;
+                i += 2;
+                continue;
+            }
+        }
+        out[j++] = s[i];
+    }
+    out[j] = '\0';
+    if (j == 0 || out[0] != '/') {
+        free(out);
+        return NULL; /* non-file or relative bookmark: skipped */
+    }
+    return out;
+}
+
+/* Decode octal escapes in /proc/mounts fields (\040 for space, etc.). */
+static char *decode_mount_field(const char *s, size_t len, AtxError *err) {
+    char *out = malloc(len + 1);
+    if (!out) {
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    size_t j = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\\' && i + 3 < len &&
+            s[i + 1] >= '0' && s[i + 1] <= '7' &&
+            s[i + 2] >= '0' && s[i + 2] <= '7' &&
+            s[i + 3] >= '0' && s[i + 3] <= '7') {
+            int v = ((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) |
+                    (s[i + 3] - '0');
+            if (v > 0 && v < 256) {
+                out[j++] = (char)v;
+                i += 3;
+                continue;
+            }
+        }
+        out[j++] = s[i];
+    }
+    out[j] = '\0';
+    return out;
+}
+
+static const char *xdg_key_label(const char *key) {
+    if (strcmp(key, "XDG_DESKTOP_DIR") == 0) return "Desktop";
+    if (strcmp(key, "XDG_DOCUMENTS_DIR") == 0) return "Documents";
+    if (strcmp(key, "XDG_DOWNLOAD_DIR") == 0) return "Downloads";
+    if (strcmp(key, "XDG_MUSIC_DIR") == 0) return "Music";
+    if (strcmp(key, "XDG_PICTURES_DIR") == 0) return "Pictures";
+    if (strcmp(key, "XDG_VIDEOS_DIR") == 0) return "Videos";
+    if (strcmp(key, "XDG_PUBLICSHARE_DIR") == 0) return "Public";
+    if (strcmp(key, "XDG_TEMPLATES_DIR") == 0) return "Templates";
+    return NULL;
+}
+
+/* Expand the value form used by user-dirs.dirs: "$HOME/..." or an absolute
+ * path. Values with other variables or relative paths are rejected. */
+static char *expand_xdg_value(const char *value, const char *home, AtxError *err) {
+    size_t vn = strlen(value);
+    if (vn == 0) return NULL;
+    if (value[0] == '"' && vn >= 2 && value[vn - 1] == '"') {
+        value++;
+        vn -= 2;
+    }
+    char inner[1024];
+    if (vn >= sizeof inner) return NULL;
+    memcpy(inner, value, vn);
+    inner[vn] = '\0';
+    if (strncmp(inner, "$HOME", 5) == 0) {
+        const char *rest = inner + 5;
+        if (*rest == '\0') return dup_str(home, err);
+        if (*rest != '/') return NULL;
+        return atx_path_join(home, rest + 1, err);
+    }
+    if (inner[0] == '/') return dup_str(inner, err);
+    return NULL;
+}
+
+static int load_xdg_user_dirs(AtxPlaces *places, const AtxDirs *dirs,
+                              AtxError *err) {
+    char *cfgdir = atx_path_join(dirs->config_home, "user-dirs.dirs", err);
+    if (!cfgdir) return -1;
+    char *buf = read_optional_file(cfgdir, err);
+    free(cfgdir);
+    if (!buf) return (err && err->code == ATX_ERR_NOMEM) ? -1 : 0;
+
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *s = trim(line);
+        if (*s && *s != '#' && strncmp(s, "XDG_", 4) == 0) {
+            char *eq = strchr(s, '=');
+            if (eq) {
+                *eq = '\0';
+                char *key = trim(s);
+                const char *label = xdg_key_label(key);
+                if (label) {
+                    char *path = expand_xdg_value(trim(eq + 1), dirs->home, err);
+                    if (!path && err && err->code == ATX_ERR_NOMEM) {
+                        free(buf);
+                        return -1;
+                    }
+                    if (path) {
+                        if (path_is_dir(path)) {
+                            if (add_place(places, label, path, ATX_PLACE_XDG,
+                                          err) != 0) {
+                                free(path);
+                                free(buf);
+                                return -1;
+                            }
+                        }
+                        free(path);
+                    }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+    return 0;
+}
+
+static int load_bookmarks(AtxPlaces *places, const AtxDirs *dirs,
+                          AtxError *err) {
+    char *dir = atx_path_join(dirs->config_home, "gtk-3.0", err);
+    if (!dir) return -1;
+    char *file = atx_path_join(dir, "bookmarks", err);
+    free(dir);
+    if (!file) return -1;
+    char *buf = read_optional_file(file, err);
+    free(file);
+    if (!buf) return (err && err->code == ATX_ERR_NOMEM) ? -1 : 0;
+
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *s = trim(line);
+        if (*s) {
+            char *space = strchr(s, ' ');
+            char *label = NULL;
+            if (space) {
+                *space = '\0';
+                label = trim(space + 1);
+            }
+            if (strncmp(s, "file://", 7) == 0) {
+                char *path = percent_decode(s + 7, err);
+                if (!path && err && err->code == ATX_ERR_NOMEM) {
+                    free(buf);
+                    return -1;
+                }
+                if (path) {
+                    char *fallback_label = NULL;
+                    if (!label || !label[0]) {
+                        fallback_label = atx_path_basename_dup(path, err);
+                        if (!fallback_label) {
+                            free(path);
+                            free(buf);
+                            return -1;
+                        }
+                        label = fallback_label;
+                    }
+                    int rc = add_place(places, label, path, ATX_PLACE_BOOKMARK,
+                                       err);
+                    free(fallback_label);
+                    free(path);
+                    if (rc != 0) {
+                        free(buf);
+                        return -1;
+                    }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+    return 0;
+}
+
+static int local_fs_type(const char *type) {
+    static const char *const types[] = {
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "vfat", "msdos", "exfat",
+        "ntfs", "ntfs3", "f2fs", "jfs", "reiserfs", "fuseblk", "iso9660",
+        "udf", "hfs", "hfsplus", "nilfs2", "bcachefs", NULL
+    };
+    for (int i = 0; types[i]; i++) {
+        if (strcmp(type, types[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int load_mounts(AtxPlaces *places, AtxError *err) {
+#if defined(__linux__)
+    char *buf = read_optional_file("/proc/self/mounts", err);
+    if (!buf) {
+        if (err && err->code == ATX_ERR_NOMEM) return -1;
+        buf = read_optional_file("/etc/mtab", err);
+        if (!buf) return (err && err->code == ATX_ERR_NOMEM) ? -1 : 0;
+    }
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        /* device mountpoint fstype options ... */
+        char *p = line;
+        char *fields[4] = {0};
+        int nf = 0;
+        while (nf < 4 && *p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            fields[nf++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = '\0';
+        }
+        if (nf >= 3 && local_fs_type(fields[2])) {
+            size_t mplen = strlen(fields[1]);
+            char *mp = decode_mount_field(fields[1], mplen, err);
+            if (!mp) {
+                free(buf);
+                return -1;
+            }
+            if (mp[0] == '/' && strcmp(mp, "/") != 0) {
+                char *label = atx_path_basename_dup(mp, err);
+                if (!label) {
+                    free(mp);
+                    free(buf);
+                    return -1;
+                }
+                int rc = add_place(places, label, mp, ATX_PLACE_MOUNT, err);
+                free(label);
+                free(mp);
+                if (rc != 0) {
+                    free(buf);
+                    return -1;
+                }
+            } else {
+                free(mp);
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+#else
+    (void)places;
+    (void)err;
+#endif
+    return 0;
+}
+
+int atx_places_build(const AtxDirs *dirs, AtxPlaces *out, AtxError *err) {
+    if (!dirs || !out) {
+        atx_error_set(err, ATX_ERR_INVALID, "invalid arguments");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (err) atx_error_clear(err);
+
+    if (add_place(out, "Home", dirs->home, ATX_PLACE_HOME, err) != 0)
+        goto fail;
+
+    if (load_xdg_user_dirs(out, dirs, err) != 0) goto fail;
+
+    if (add_place(out, "Filesystem", "/", ATX_PLACE_ROOT, err) != 0)
+        goto fail;
+
+    char *trash = atx_path_join(dirs->data_home, "Trash", err);
+    if (!trash) goto fail;
+    int rc = add_place(out, "Trash", trash, ATX_PLACE_TRASH, err);
+    free(trash);
+    if (rc != 0) goto fail;
+
+    if (load_bookmarks(out, dirs, err) != 0) goto fail;
+    if (load_mounts(out, err) != 0) goto fail;
+    return 0;
+
+fail:
+    atx_places_free(out);
+    return -1;
+}
+
+void atx_places_free(AtxPlaces *places) {
+    if (!places) return;
+    for (size_t i = 0; i < places->count; i++) {
+        free(places->items[i].label);
+        free(places->items[i].path);
+    }
+    free(places->items);
+    memset(places, 0, sizeof *places);
+}

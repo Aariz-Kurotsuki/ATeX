@@ -35,19 +35,24 @@ SRC_FS := \
 	src/fs/entry.c \
 	src/fs/scan.c
 
+SRC_MODEL := \
+	src/model/places.c \
+	src/model/nav.c
+
 SRC_CLI := src/cli/main.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_FS := $(SRC_FS:.c=.o)
+OBJ_MODEL := $(SRC_MODEL:.c=.o)
 OBJ_CLI := $(SRC_CLI:.c=.o)
-OBJ_TESTS := tests/test_main.o tests/test_fs.o tests/bench_scan.o
-DEPS := $(OBJ_CORE:.o=.d) $(OBJ_FS:.o=.d) $(OBJ_CLI:.o=.d) $(OBJ_TESTS:.o=.d)
+OBJ_TESTS := tests/test_main.o tests/test_fs.o tests/test_model.o tests/bench_scan.o
+DEPS := $(OBJ_CORE:.o=.d) $(OBJ_FS:.o=.d) $(OBJ_MODEL:.o=.d) $(OBJ_CLI:.o=.d) $(OBJ_TESTS:.o=.d)
 
 .PHONY: all clean test bench san install uninstall
 
 all: atex
 
-atex: $(OBJ_CORE) $(OBJ_FS) $(OBJ_CLI)
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_CLI) $(LDLIBS)
+atex: $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI) $(LDLIBS)
 
 %.o: %.c
 	$(CC) $(ALL_CFLAGS) -MMD -MP -c -o $@ $<
@@ -58,12 +63,16 @@ tests/run_tests: $(OBJ_CORE) tests/test_main.o
 tests/run_fs_tests: $(OBJ_CORE) $(OBJ_FS) tests/test_fs.o
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) tests/test_fs.o $(LDLIBS)
 
+tests/run_model_tests: $(OBJ_CORE) $(OBJ_MODEL) tests/test_model.o
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_MODEL) tests/test_model.o $(LDLIBS)
+
 tests/bench_scan: $(OBJ_CORE) $(OBJ_FS) tests/bench_scan.o
 	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) tests/bench_scan.o $(LDLIBS)
 
-test: tests/run_tests tests/run_fs_tests
+test: tests/run_tests tests/run_fs_tests tests/run_model_tests
 	./tests/run_tests
 	./tests/run_fs_tests
+	./tests/run_model_tests
 
 bench: tests/bench_scan
 	./tests/bench_scan 10000
@@ -80,6 +89,6 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/atex"
 
 clean:
-	rm -f atex tests/run_tests tests/run_fs_tests tests/bench_scan $(OBJ_CORE) $(OBJ_FS) $(OBJ_CLI) $(OBJ_TESTS) $(DEPS)
+	rm -f atex tests/run_tests tests/run_fs_tests tests/run_model_tests tests/bench_scan $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_CLI) $(OBJ_TESTS) $(DEPS)
 
 -include $(DEPS)

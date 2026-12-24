@@ -5,6 +5,7 @@
 #include "core/paths.h"
 #include "fs/entry.h"
 #include "fs/scan.h"
+#include "model/places.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +29,7 @@ static void print_usage(FILE *out) {
         "  ls [-a] [-l] [--json] [--sort=name|size|type|modified] [--reverse]\n"
         "     [--no-dirs-first] [PATH]   list a directory\n"
         "  stat [--json] PATH            show metadata for one path\n"
+        "  places [--json]               list places (home, XDG dirs, bookmarks, mounts)\n"
         "  --caps                        show detected kernel/filesystem capabilities\n"
         "  -h, --help                    show this help\n"
         "  -V, --version                 show version\n",
@@ -104,6 +106,7 @@ static int cmd_ls(int argc, char **argv) {
     AtxListOptions opts;
     atx_list_options_init(&opts);
     const char *path = ".";
+    bool have_path = false;
     bool end_opts = false;
 
     for (int i = 0; i < argc; i++) {
@@ -150,11 +153,12 @@ static int cmd_ls(int argc, char **argv) {
             }
             continue;
         }
-        if (path[0] != '.' || path[1] != '\0') {
+        if (have_path) {
             fprintf(stderr, "atex: too many paths (expected one)\n");
             return 2;
         }
         path = arg;
+        have_path = true;
     }
     opts.show_hidden = show_hidden;
 
@@ -257,12 +261,15 @@ static int cmd_ls(int argc, char **argv) {
 
 static int cmd_stat(int argc, char **argv) {
     bool json = false;
+    bool end_opts = false;
     const char *path = NULL;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "--json") == 0) {
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && strcmp(arg, "--json") == 0) {
             json = true;
-        } else if (arg[0] == '-' && arg[1] != '\0') {
+        } else if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "atex: unknown option: %s\n", arg);
             return 2;
         } else if (path) {
@@ -352,6 +359,58 @@ static int cmd_stat(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_places(int argc, char **argv) {
+    bool json = false;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = true;
+        } else {
+            fprintf(stderr, "atex: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    AtxDirs dirs;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_dirs_init(&dirs, &err) != 0) {
+        fprintf(stderr, "atex: %s\n", err.message);
+        return 1;
+    }
+    AtxPlaces places;
+    if (atx_places_build(&dirs, &places, &err) != 0) {
+        fprintf(stderr, "atex: %s\n", err.message);
+        atx_dirs_free(&dirs);
+        return 1;
+    }
+    if (json) {
+        fputs("[\n", stdout);
+        for (size_t i = 0; i < places.count; i++) {
+            AtxPlace *p = &places.items[i];
+            char *jl = atx_json_quote(p->label, &err);
+            char *jp = atx_json_quote(p->path, &err);
+            char *jk = atx_json_quote(atx_place_kind_name(p->kind), &err);
+            if (!jl || !jp || !jk) {
+                fprintf(stderr, "atex: %s\n", err.message);
+                free(jl); free(jp); free(jk);
+                atx_places_free(&places);
+                atx_dirs_free(&dirs);
+                return 1;
+            }
+            printf("  {\"label\": %s, \"path\": %s, \"kind\": %s}%s\n",
+                   jl, jp, jk, i + 1 < places.count ? "," : "");
+            free(jl); free(jp); free(jk);
+        }
+        fputs("]\n", stdout);
+    } else {
+        for (size_t i = 0; i < places.count; i++) {
+            printf("%s\t%s\n", places.items[i].label, places.items[i].path);
+        }
+    }
+    atx_places_free(&places);
+    atx_dirs_free(&dirs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) {
         print_usage(stdout);
@@ -369,6 +428,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "--caps") == 0) return cmd_caps();
     if (strcmp(cmd, "ls") == 0) return cmd_ls(argc - 2, argv + 2);
     if (strcmp(cmd, "stat") == 0) return cmd_stat(argc - 2, argv + 2);
+    if (strcmp(cmd, "places") == 0) return cmd_places(argc - 2, argv + 2);
     fprintf(stderr, "atex: unknown command: %s\n", cmd);
     fprintf(stderr, "Try 'atex --help'.\n");
     return 2;
