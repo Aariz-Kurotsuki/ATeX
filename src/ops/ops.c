@@ -105,6 +105,15 @@ void atx_delete_options_init(AtxDeleteOptions *opts) {
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 
+static unsigned char dirent_dtype(const struct dirent *de) {
+#ifdef _DIRENT_HAVE_D_TYPE
+    return de->d_type;
+#else
+    (void)de;
+    return 0;
+#endif
+}
+
 static bool same_file_l(const char *a, const char *b) {
     struct stat sa, sb;
     if (lstat(a, &sa) != 0 || lstat(b, &sb) != 0) return false;
@@ -156,37 +165,6 @@ static char *temp_template(const char *target, const char *prefix, AtxError *err
     snprintf(tmpl, n, "%s/%sXXXXXX", dir, prefix);
     free(dir);
     return tmpl;
-}
-
-/* Create an empty temp file next to target, returning an open fd. */
-static int make_temp_file(const char *target, char **path_out, AtxError *err) {
-    char *tmpl = temp_template(target, ".atex.tmp.", err);
-    if (!tmpl) return -1;
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        int e = errno;
-        free(tmpl);
-        atx_error_set_errno(err, atx_map_errno(e), e, target);
-        return -1;
-    }
-    int flags = fcntl(fd, F_GETFD);
-    if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    *path_out = tmpl;
-    return fd;
-}
-
-/* Create a temp directory next to target (0700 initially). */
-static int make_temp_dir(const char *target, char **path_out, AtxError *err) {
-    char *tmpl = temp_template(target, ".atex.tmp.", err);
-    if (!tmpl) return -1;
-    if (!mkdtemp(tmpl)) {
-        int e = errno;
-        free(tmpl);
-        atx_error_set_errno(err, atx_map_errno(e), e, target);
-        return -1;
-    }
-    *path_out = tmpl;
-    return 0;
 }
 
 /* Create a unique path (file created then removed) next to target. */
@@ -313,44 +291,117 @@ static int plan_target(const char *target, AtxConflictPolicy policy,
 /* ------------------------------------------------------------------ */
 /* Removal helpers                                                     */
 
-static int remove_entry_at(int parent_fd, const char *name,
-                           const char *fullpath, bool recursive, int depth,
-                           const AtxJob *job, AtxError *err) {
-    struct stat st;
-    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) return 0;
-        int e = errno;
-        atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
-        return -1;
+static void set_child_errno(AtxError *err, int e, const char *parent,
+                            const char *name) {
+    AtxError ignored;
+    atx_error_clear(&ignored);
+    char *child = atx_path_join(parent, name, &ignored);
+    if (child) {
+        atx_error_set_errno(err, atx_map_errno(e), e, child);
+        free(child);
+    } else {
+        atx_error_set_errno(err, atx_map_errno(e), e, name);
     }
+}
+
+static int set_child_error(AtxError *err, AtxErrorCode code,
+                           const char *parent, const char *name,
+                           const char *suffix) {
+    AtxError ignored;
+    atx_error_clear(&ignored);
+    char *child = atx_path_join(parent, name, &ignored);
+    if (child) {
+        atx_error_set(err, code, "%s: %s", child, suffix);
+        free(child);
+    } else {
+        atx_error_set(err, code, "%s: %s", name, suffix);
+    }
+    return -1;
+}
+
+static int remove_entry_at(int parent_fd, const char *name,
+                           const char *parent_path, bool recursive, int depth,
+                           unsigned char dtype, const AtxJob *job,
+                           AtxError *err) {
     if (atx_job_canceled(job, err)) return -1;
-    if (S_ISDIR(st.st_mode)) {
-        if (!recursive) {
-            atx_error_set(err, ATX_ERR_IS_DIR, "%s: is a directory", fullpath);
+
+    bool is_dir = false;
+    /* Fast path: the directory entry type is known and is not a directory.
+     * unlinkat is safe regardless of a concurrent type change (it never
+     * follows symlinks); fall through to stat-based handling on EISDIR or
+     * unknown types. */
+#ifdef DT_DIR
+    if (dtype == DT_DIR) {
+        is_dir = true;
+    } else
+#endif
+    if (dtype != 0) {
+        if (unlinkat(parent_fd, name, 0) == 0) return 0;
+        int e = errno;
+        if (e == ENOENT) return 0;
+        if (e != EISDIR) {
+            set_child_errno(err, e, parent_path, name);
             return -1;
         }
-        if (depth > MAX_TREE_DEPTH) {
-            atx_error_set(err, ATX_ERR_TOO_LARGE, "%s: directory tree too deep",
-                          fullpath);
+        /* Raced into a directory; resolve the real type below. */
+        dtype = 0;
+    }
+
+    if (!is_dir) {
+        struct stat st;
+        if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) return 0;
+            int e = errno;
+            set_child_errno(err, e, parent_path, name);
             return -1;
+        }
+        is_dir = S_ISDIR(st.st_mode);
+    }
+
+    if (is_dir) {
+        if (!recursive) {
+            return set_child_error(err, ATX_ERR_IS_DIR, parent_path, name,
+                                   "is a directory");
+        }
+        if (depth > MAX_TREE_DEPTH) {
+            return set_child_error(err, ATX_ERR_TOO_LARGE, parent_path, name,
+                                   "directory tree too deep");
         }
         int fd = openat(parent_fd, name,
                         O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
         if (fd < 0) {
             int e = errno;
-            atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
+            if (e == ENOENT) return 0;
+            set_child_errno(err, e, parent_path, name);
             return -1;
         }
         DIR *d = fdopendir(fd);
         if (!d) {
             int e = errno;
             close(fd);
-            atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
+            set_child_errno(err, e, parent_path, name);
             return -1;
         }
-        /* Snapshot the entry names before deleting anything so directory
+        char *dirpath = NULL;
+        {
+            AtxError ignored;
+            atx_error_clear(&ignored);
+            dirpath = atx_path_join(parent_path, name, &ignored);
+            if (!dirpath) {
+                atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                closedir(d);
+                return -1;
+            }
+        }
+        /* Snapshot names and d_type before deleting anything so directory
          * mutation cannot cause readdir to skip entries. */
-        char **names = NULL;
+        char *namebuf = NULL;
+        size_t namebuf_len = 0, namebuf_cap = 0;
+        typedef struct {
+            size_t off;
+            unsigned char dtype;
+        } ChildRef;
+        ChildRef *kids = NULL;
         size_t count = 0, cap = 0;
         int rc = 0;
         for (;;) {
@@ -359,7 +410,7 @@ static int remove_entry_at(int parent_fd, const char *name,
             if (!de) {
                 if (errno != 0) {
                     int e = errno;
-                    atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
+                    set_child_errno(err, e, dirpath, ".");
                     rc = -1;
                 }
                 break;
@@ -367,55 +418,61 @@ static int remove_entry_at(int parent_fd, const char *name,
             if (strcmp(de->d_name, ".") == 0 ||
                 strcmp(de->d_name, "..") == 0)
                 continue;
-            if (count == cap) {
-                size_t ncap = cap ? cap * 2 : 16;
-                char **n = realloc(names, ncap * sizeof *n);
-                if (!n) {
+            size_t nlen = strlen(de->d_name) + 1;
+            if (namebuf_len + nlen > namebuf_cap) {
+                size_t ncap = namebuf_cap ? namebuf_cap * 2 : 512;
+                while (ncap < namebuf_len + nlen) ncap *= 2;
+                char *nb = realloc(namebuf, ncap);
+                if (!nb) {
                     atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
                     rc = -1;
                     break;
                 }
-                names = n;
+                namebuf = nb;
+                namebuf_cap = ncap;
+            }
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2 : 16;
+                ChildRef *nk = realloc(kids, ncap * sizeof *nk);
+                if (!nk) {
+                    atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                    rc = -1;
+                    break;
+                }
+                kids = nk;
                 cap = ncap;
             }
-            names[count] = atx_strdup(de->d_name, err);
-            if (!names[count]) {
-                rc = -1;
-                break;
-            }
+            memcpy(namebuf + namebuf_len, de->d_name, nlen);
+            kids[count].off = namebuf_len;
+            kids[count].dtype = dirent_dtype(de);
+            namebuf_len += nlen;
             count++;
         }
         if (rc == 0) {
             for (size_t i = 0; i < count; i++) {
-                if (atx_job_canceled(job, err)) {
-                    rc = -1;
-                    break;
-                }
-                char *child = atx_path_join(fullpath, names[i], err);
-                if (!child) {
-                    rc = -1;
-                    break;
-                }
-                rc = remove_entry_at(dirfd(d), names[i], child, true,
-                                     depth + 1, job, err);
-                free(child);
+                const char *cname = namebuf + kids[i].off;
+                rc = remove_entry_at(dirfd(d), cname, dirpath, true,
+                                     depth + 1, kids[i].dtype, job, err);
                 if (rc != 0) break;
             }
         }
-        for (size_t i = 0; i < count; i++) free(names[i]);
-        free(names);
+        free(kids);
+        free(namebuf);
         closedir(d);
+        free(dirpath);
         if (rc != 0) return -1;
         if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
             int e = errno;
-            atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
+            if (e == ENOENT) return 0;
+            set_child_errno(err, e, parent_path, name);
             return -1;
         }
         return 0;
     }
     if (unlinkat(parent_fd, name, 0) != 0) {
         int e = errno;
-        atx_error_set_errno(err, atx_map_errno(e), e, fullpath);
+        if (e == ENOENT) return 0;
+        set_child_errno(err, e, parent_path, name);
         return -1;
     }
     return 0;
@@ -458,7 +515,7 @@ static int remove_path_any(const char *path, const AtxJob *job, AtxError *err) {
         free(clean);
         return -1;
     }
-    int rc = remove_entry_at(pfd, base, clean, true, 0, job, err);
+    int rc = remove_entry_at(pfd, base, parent, true, 0, 0, job, err);
     close(pfd);
     free(parent);
     free(base);
@@ -541,6 +598,7 @@ typedef struct {
     ino_t *vis_ino;
     size_t vis_count;
     size_t vis_cap;
+    unsigned long tmp_seq;
 } CopyCtx;
 
 static int changed_or_canceled(const CopyCtx *ctx, AtxError *err) {
@@ -578,6 +636,69 @@ static int visited_push(CopyCtx *ctx, const struct stat *st, AtxError *err) {
 
 static void visited_pop(CopyCtx *ctx) {
     if (ctx->vis_count > 0) ctx->vis_count--;
+}
+
+/* Generate a unique-looking temp path next to target. Callers create it with
+ * O_EXCL / mkdir / symlink and retry on EEXIST, so predictable names cannot
+ * be exploited to overwrite or follow an existing entry. */
+static char *temp_candidate_ctx(CopyCtx *ctx, const char *target,
+                                const char *prefix, AtxError *err) {
+    char *dir = parent_dir(target, err);
+    if (!dir) return NULL;
+    size_t n = strlen(dir) + strlen(prefix) + 48;
+    char *out = malloc(n);
+    if (!out) {
+        free(dir);
+        atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    snprintf(out, n, "%s/%s%ld.%lu", dir, prefix, (long)getpid(),
+             ++ctx->tmp_seq);
+    free(dir);
+    return out;
+}
+
+static int make_temp_file_ctx(CopyCtx *ctx, const char *target,
+                              char **path_out, AtxError *err) {
+    for (int attempt = 0; attempt < 10000; attempt++) {
+        char *cand = temp_candidate_ctx(ctx, target, ".atex.tmp.", err);
+        if (!cand) return -1;
+        int fd = open(cand, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            *path_out = cand;
+            return fd;
+        }
+        int e = errno;
+        free(cand);
+        if (e != EEXIST) {
+            atx_error_set_errno(err, atx_map_errno(e), e, target);
+            return -1;
+        }
+    }
+    atx_error_set(err, ATX_ERR_EXISTS, "%s: cannot create temporary file",
+                  target);
+    return -1;
+}
+
+static int make_temp_dir_ctx(CopyCtx *ctx, const char *target,
+                             char **path_out, AtxError *err) {
+    for (int attempt = 0; attempt < 10000; attempt++) {
+        char *cand = temp_candidate_ctx(ctx, target, ".atex.tmp.", err);
+        if (!cand) return -1;
+        if (mkdir(cand, 0700) == 0) {
+            *path_out = cand;
+            return 0;
+        }
+        int e = errno;
+        free(cand);
+        if (e != EEXIST) {
+            atx_error_set_errno(err, atx_map_errno(e), e, target);
+            return -1;
+        }
+    }
+    atx_error_set(err, ATX_ERR_EXISTS, "%s: cannot create temporary directory",
+                  target);
+    return -1;
 }
 
 static int write_all_at(int fd, const unsigned char *data, size_t len,
@@ -818,15 +939,27 @@ static int copy_symlink(CopyCtx *ctx, const char *src, const char *dst,
     }
 
     char *tmp = NULL;
-    if (make_free_name(plan.target, ".atex.tmp.", &tmp, err) != 0) {
-        free(link);
-        plan_free(&plan);
-        return -1;
-    }
-    if (symlink(link, tmp) != 0) {
+    for (int attempt = 0; attempt < 10000; attempt++) {
+        tmp = temp_candidate_ctx(ctx, plan.target, ".atex.tmp.", err);
+        if (!tmp) {
+            free(link);
+            plan_free(&plan);
+            return -1;
+        }
+        if (symlink(link, tmp) == 0) break;
         int e = errno;
-        atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
         free(tmp);
+        tmp = NULL;
+        if (e != EEXIST) {
+            atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
+            free(link);
+            plan_free(&plan);
+            return -1;
+        }
+    }
+    if (!tmp) {
+        atx_error_set(err, ATX_ERR_EXISTS,
+                      "%s: cannot create temporary symlink", plan.target);
         free(link);
         plan_free(&plan);
         return -1;
@@ -864,27 +997,42 @@ static int copy_symlink(CopyCtx *ctx, const char *src, const char *dst,
     return rc;
 }
 
-static int copy_regular(CopyCtx *ctx, const char *src, const char *dst,
-                        AtxError *err) {
-    int sfd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (sfd < 0) {
-        int e = errno;
-        atx_error_set_errno(err, atx_map_errno(e), e, src);
-        return -1;
+/* Copy data and preserve metadata onto an already-open destination fd.
+ * The caller owns and closes both fds. */
+static int write_regular_data(CopyCtx *ctx, const char *srcpath,
+                              const char *dstpath, int sfd,
+                              const struct stat *st, int dfd, AtxError *err) {
+    int rc = copy_data(ctx, srcpath, sfd, dfd, (uint64_t)st->st_size, err);
+    if (rc == 0 && changed_or_canceled(ctx, err)) rc = -1;
+    if (rc == 0 && ctx->opts->preserve) {
+        if (fchmod(dfd, st->st_mode & 07777) != 0) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, dstpath);
+            rc = -1;
+        } else {
+            struct timespec ts[2];
+            fill_timespec(st, ts);
+            if (futimens(dfd, ts) != 0 && errno != ENOSYS &&
+                errno != EOPNOTSUPP) {
+                int e = errno;
+                atx_error_set_errno(err, atx_map_errno(e), e, dstpath);
+                rc = -1;
+            }
+        }
     }
-    struct stat st;
-    if (fstat(sfd, &st) != 0) {
-        int e = errno;
-        atx_error_set_errno(err, atx_map_errno(e), e, src);
-        close(sfd);
-        return -1;
+    if (rc == 0 && ctx->opts->durable) {
+        if (fsync(dfd) != 0 && errno != EINVAL && errno != ENOSYS) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, dstpath);
+            rc = -1;
+        }
     }
-    if (!S_ISREG(st.st_mode)) {
-        atx_error_set(err, ATX_ERR_UNSUPPORTED, "%s: not a regular file", src);
-        close(sfd);
-        return -1;
-    }
+    return rc;
+}
 
+static int copy_regular_fd(CopyCtx *ctx, const char *src, const char *dst,
+                           int sfd, const struct stat *stp, AtxError *err) {
+    struct stat st = *stp;
     TargetPlan plan;
     if (plan_target(dst, ctx->opts->conflict, &plan, err) != 0) {
         close(sfd);
@@ -905,37 +1053,13 @@ static int copy_regular(CopyCtx *ctx, const char *src, const char *dst,
     }
 
     char *tmp = NULL;
-    int dfd = make_temp_file(plan.target, &tmp, err);
+    int dfd = make_temp_file_ctx(ctx, plan.target, &tmp, err);
     if (dfd < 0) {
         close(sfd);
         plan_free(&plan);
         return -1;
     }
-    int rc = copy_data(ctx, src, sfd, dfd, (uint64_t)st.st_size, err);
-    if (rc == 0 && changed_or_canceled(ctx, err)) rc = -1;
-    if (rc == 0 && ctx->opts->preserve) {
-        if (fchmod(dfd, st.st_mode & 07777) != 0) {
-            int e = errno;
-            atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
-            rc = -1;
-        } else {
-            struct timespec ts[2];
-            fill_timespec(&st, ts);
-            if (futimens(dfd, ts) != 0 && errno != ENOSYS &&
-                errno != EOPNOTSUPP) {
-                int e = errno;
-                atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
-                rc = -1;
-            }
-        }
-    }
-    if (rc == 0 && ctx->opts->durable) {
-        if (fsync(dfd) != 0 && errno != EINVAL && errno != ENOSYS) {
-            int e = errno;
-            atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
-            rc = -1;
-        }
-    }
+    int rc = write_regular_data(ctx, src, plan.target, sfd, &st, dfd, err);
     if (close(dfd) != 0 && rc == 0) {
         int e = errno;
         atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
@@ -966,8 +1090,243 @@ static int copy_regular(CopyCtx *ctx, const char *src, const char *dst,
     return rc;
 }
 
+static int copy_regular(CopyCtx *ctx, const char *src, const char *dst,
+                        AtxError *err) {
+    int sfd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (sfd < 0) {
+        int e = errno;
+        atx_error_set_errno(err, atx_map_errno(e), e, src);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(sfd, &st) != 0) {
+        int e = errno;
+        atx_error_set_errno(err, atx_map_errno(e), e, src);
+        close(sfd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        atx_error_set(err, ATX_ERR_UNSUPPORTED, "%s: not a regular file", src);
+        close(sfd);
+        return -1;
+    }
+    return copy_regular_fd(ctx, src, dst, sfd, &st, err);
+}
+
 static int copy_entry_depth(CopyCtx *ctx, const char *src, const char *dst,
                             int depth, AtxError *err);
+static int copy_entry_dtype(CopyCtx *ctx, const char *src, const char *dst,
+                            int depth, unsigned char dtype, AtxError *err);
+
+/* Copy a directory whose destination already exists as a brand-new, private
+ * temp directory (mode 0700). Entries are created directly with *at calls:
+ * no per-child target conflict check, temp file, or rename is needed because
+ * the whole tree is installed atomically by renaming the top temp dir. This
+ * is only used when not following symlinks (no directory cycles possible). */
+static int copy_fresh_dir(CopyCtx *ctx, DIR *dir, int ddirfd,
+                          const char *srcpath, const char *dstpath,
+                          int depth, AtxError *err) {
+    int sdirfd = dirfd(dir);
+    int rc = 0;
+    char *schild = NULL;
+    char *dchild = NULL;
+    size_t pathcap = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) {
+            if (errno != 0) {
+                int e = errno;
+                atx_error_set_errno(err, atx_map_errno(e), e, srcpath);
+                rc = -1;
+            }
+            break;
+        }
+        const char *name = de->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (changed_or_canceled(ctx, err)) {
+            rc = -1;
+            break;
+        }
+        if (depth + 1 > MAX_TREE_DEPTH) {
+            atx_error_set(err, ATX_ERR_TOO_LARGE,
+                          "%s: directory tree too deep", srcpath);
+            rc = -1;
+            break;
+        }
+        unsigned char dtype = dirent_dtype(de);
+        size_t nl = strlen(name);
+        size_t sl = strlen(srcpath), dl = strlen(dstpath);
+        int sslash = sl > 0 && srcpath[sl - 1] == '/';
+        int dslash = dl > 0 && dstpath[dl - 1] == '/';
+        size_t sneed = sl + (size_t)(sslash ? 0 : 1) + nl + 1;
+        size_t dneed = dl + (size_t)(dslash ? 0 : 1) + nl + 1;
+        size_t need = sneed > dneed ? sneed : dneed;
+        if (need > pathcap) {
+            size_t ncap = need + 64;
+            char *ns = realloc(schild, ncap);
+            if (!ns) {
+                atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                rc = -1;
+                break;
+            }
+            schild = ns;
+            char *nd = realloc(dchild, ncap);
+            if (!nd) {
+                atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                rc = -1;
+                break;
+            }
+            dchild = nd;
+            pathcap = ncap;
+        }
+        snprintf(schild, pathcap, sslash ? "%s%s" : "%s/%s", srcpath, name);
+        snprintf(dchild, pathcap, dslash ? "%s%s" : "%s/%s", dstpath, name);
+        bool handled = false;
+        if (dtype != 0) {
+#ifdef DT_REG
+            if (dtype == DT_REG) {
+                int sfd = openat(sdirfd, name,
+                                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                if (sfd >= 0) {
+                    struct stat st;
+                    if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                        int dfd = openat(ddirfd, name,
+                                         O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                                         0600);
+                        if (dfd < 0) {
+                            int e = errno;
+                            close(sfd);
+                            atx_error_set_errno(err, atx_map_errno(e), e,
+                                                dchild);
+                            rc = -1;
+                        } else {
+                            rc = write_regular_data(ctx, schild, dchild, sfd,
+                                                    &st, dfd, err);
+                            if (close(dfd) != 0 && rc == 0) {
+                                int e = errno;
+                                atx_error_set_errno(err, atx_map_errno(e), e,
+                                                    dchild);
+                                rc = -1;
+                            }
+                            if (close(sfd) != 0 && rc == 0) {
+                                int e = errno;
+                                atx_error_set_errno(err, atx_map_errno(e), e,
+                                                    schild);
+                                rc = -1;
+                            }
+                        }
+                        handled = true;
+                    } else {
+                        close(sfd);
+                    }
+                } else if (errno != ELOOP && errno != ENOTDIR) {
+                    int e = errno;
+                    atx_error_set_errno(err, atx_map_errno(e), e, schild);
+                    rc = -1;
+                    handled = true;
+                }
+            }
+#endif
+#ifdef DT_DIR
+            if (!handled && rc == 0 && dtype == DT_DIR) {
+                int sfd = openat(sdirfd, name,
+                                 O_RDONLY | O_CLOEXEC | O_DIRECTORY |
+                                     O_NOFOLLOW);
+                if (sfd >= 0) {
+                    struct stat st;
+                    if (fstat(sfd, &st) != 0) {
+                        int e = errno;
+                        close(sfd);
+                        atx_error_set_errno(err, atx_map_errno(e), e, schild);
+                        rc = -1;
+                        handled = true;
+                    } else {
+                        DIR *sub = fdopendir(sfd);
+                        if (!sub) {
+                            int e = errno;
+                            close(sfd);
+                            atx_error_set_errno(err, atx_map_errno(e), e,
+                                                schild);
+                            rc = -1;
+                            handled = true;
+                        } else if (mkdirat(ddirfd, name, 0700) != 0) {
+                            int e = errno;
+                            closedir(sub);
+                            atx_error_set_errno(err, atx_map_errno(e), e,
+                                                dchild);
+                            rc = -1;
+                            handled = true;
+                        } else {
+                            int cdfd = openat(ddirfd, name,
+                                              O_RDONLY | O_CLOEXEC |
+                                                  O_DIRECTORY | O_NOFOLLOW);
+                            if (cdfd < 0) {
+                                int e = errno;
+                                closedir(sub);
+                                atx_error_set_errno(err, atx_map_errno(e), e,
+                                                    dchild);
+                                rc = -1;
+                                handled = true;
+                            } else {
+                                rc = copy_fresh_dir(ctx, sub, cdfd, schild,
+                                                    dchild, depth + 1, err);
+                                closedir(sub);
+                                if (rc == 0 && ctx->opts->preserve) {
+                                    struct timespec ts[2];
+                                    fill_timespec(&st, ts);
+                                    if (fchmod(cdfd, st.st_mode & 07777) != 0) {
+                                        int e = errno;
+                                        atx_error_set_errno(
+                                            err, atx_map_errno(e), e, dchild);
+                                        rc = -1;
+                                    } else if (futimens(cdfd, ts) != 0 &&
+                                               errno != ENOSYS &&
+                                               errno != EOPNOTSUPP) {
+                                        int e = errno;
+                                        atx_error_set_errno(
+                                            err, atx_map_errno(e), e, dchild);
+                                        rc = -1;
+                                    }
+                                }
+                                if (rc == 0 && ctx->opts->durable &&
+                                    fsync(cdfd) != 0 && errno != EINVAL &&
+                                    errno != ENOSYS) {
+                                    int e = errno;
+                                    atx_error_set_errno(err, atx_map_errno(e),
+                                                        e, dchild);
+                                    rc = -1;
+                                }
+                                if (close(cdfd) != 0 && rc == 0) {
+                                    int e = errno;
+                                    atx_error_set_errno(err, atx_map_errno(e),
+                                                        e, dchild);
+                                    rc = -1;
+                                }
+                                handled = true;
+                            }
+                        }
+                    }
+                } else if (errno != ENOTDIR && errno != ELOOP) {
+                    int e = errno;
+                    atx_error_set_errno(err, atx_map_errno(e), e, schild);
+                    rc = -1;
+                    handled = true;
+                }
+            }
+#endif
+        }
+        if (!handled) {
+            /* Symlinks, special files, DT_UNKNOWN, or a raced type change:
+             * use the full checked path, still inside the private temp dir. */
+            rc = copy_entry_dtype(ctx, schild, dchild, depth + 1, dtype, err);
+        }
+        if (rc != 0) break;
+    }
+    free(schild);
+    free(dchild);
+    return rc;
+}
 
 static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
                           const struct stat *srcst, int depth, AtxError *err) {
@@ -1044,7 +1403,8 @@ static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
                 rc = -1;
                 break;
             }
-            rc = copy_entry_depth(ctx, schild, dchild, depth + 1, err);
+            rc = copy_entry_dtype(ctx, schild, dchild, depth + 1,
+                                  dirent_dtype(de), err);
             free(schild);
             free(dchild);
             if (rc != 0) break;
@@ -1059,45 +1419,58 @@ static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
     }
 
     char *tmpdir = NULL;
-    if (make_temp_dir(plan.target, &tmpdir, err) != 0) {
+    int ddirfd = -1;
+    if (make_temp_dir_ctx(ctx, plan.target, &tmpdir, err) != 0) {
         closedir(dir);
         plan_free(&plan);
         if (ctx->opts->follow_symlinks) visited_pop(ctx);
         return -1;
     }
 
-    for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(dir);
-        if (!de) {
-            if (errno != 0) {
-                int e = errno;
-                atx_error_set_errno(err, atx_map_errno(e), e, src);
-                rc = -1;
+    if (!ctx->opts->follow_symlinks) {
+        ddirfd = open(tmpdir, O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+        if (ddirfd < 0) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, tmpdir);
+            rc = -1;
+        } else {
+            rc = copy_fresh_dir(ctx, dir, ddirfd, src, tmpdir, depth, err);
+        }
+    } else {
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(dir);
+            if (!de) {
+                if (errno != 0) {
+                    int e = errno;
+                    atx_error_set_errno(err, atx_map_errno(e), e, src);
+                    rc = -1;
+                }
+                break;
             }
-            break;
-        }
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        if (changed_or_canceled(ctx, err)) {
-            rc = -1;
-            break;
-        }
-        char *schild = atx_path_join(src, de->d_name, err);
-        if (!schild) {
-            rc = -1;
-            break;
-        }
-        char *dchild = atx_path_join(tmpdir, de->d_name, err);
-        if (!dchild) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            if (changed_or_canceled(ctx, err)) {
+                rc = -1;
+                break;
+            }
+            char *schild = atx_path_join(src, de->d_name, err);
+            if (!schild) {
+                rc = -1;
+                break;
+            }
+            char *dchild = atx_path_join(tmpdir, de->d_name, err);
+            if (!dchild) {
+                free(schild);
+                rc = -1;
+                break;
+            }
+            rc = copy_entry_dtype(ctx, schild, dchild, depth + 1,
+                                  dirent_dtype(de), err);
             free(schild);
-            rc = -1;
-            break;
+            free(dchild);
+            if (rc != 0) break;
         }
-        rc = copy_entry_depth(ctx, schild, dchild, depth + 1, err);
-        free(schild);
-        free(dchild);
-        if (rc != 0) break;
     }
     closedir(dir);
 
@@ -1115,6 +1488,22 @@ static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
             atx_error_set_errno(err, atx_map_errno(e), e, plan.target);
             rc = -1;
         }
+    }
+    /* Flush the temp dir metadata/entries after chmod/utimens, before the
+     * atomic rename, so durable mode covers the whole tree. */
+    if (ddirfd >= 0) {
+        if (rc == 0 && ctx->opts->durable && fsync(ddirfd) != 0 &&
+            errno != EINVAL && errno != ENOSYS) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, tmpdir);
+            rc = -1;
+        }
+        if (close(ddirfd) != 0 && rc == 0) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, tmpdir);
+            rc = -1;
+        }
+        ddirfd = -1;
     }
     if (rc == 0) {
         rc = plan.replace ? replace_path_with(tmpdir, plan.target, err)
@@ -1168,6 +1557,39 @@ static int copy_entry_depth(CopyCtx *ctx, const char *src, const char *dst,
     if (S_ISREG(st.st_mode)) return copy_regular(ctx, src, dst, err);
     atx_error_set(err, ATX_ERR_UNSUPPORTED, "%s: unsupported file type", src);
     return -1;
+}
+
+/* Copy one child when readdir supplied a d_type hint. For regular files this
+ * avoids a separate lstat/stat path lookup: open(O_NOFOLLOW)+fstat is
+ * authoritative. Any type mismatch (race or unknown d_type) falls back to the
+ * full lstat dispatch, so behavior and safety are identical. */
+static int copy_entry_dtype(CopyCtx *ctx, const char *src, const char *dst,
+                            int depth, unsigned char dtype, AtxError *err) {
+#ifdef DT_REG
+    if (!ctx->opts->follow_symlinks && dtype == DT_REG) {
+        int sfd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (sfd >= 0) {
+            struct stat st;
+            if (fstat(sfd, &st) != 0) {
+                int e = errno;
+                close(sfd);
+                atx_error_set_errno(err, atx_map_errno(e), e, src);
+                return -1;
+            }
+            if (S_ISREG(st.st_mode))
+                return copy_regular_fd(ctx, src, dst, sfd, &st, err);
+            close(sfd);
+            /* Entry changed type concurrently; handle it as its new type. */
+        } else if (errno != ELOOP && errno != ENOTDIR) {
+            int e = errno;
+            atx_error_set_errno(err, atx_map_errno(e), e, src);
+            return -1;
+        }
+    }
+#else
+    (void)dtype;
+#endif
+    return copy_entry_depth(ctx, src, dst, depth, err);
 }
 
 /* Resolve dst semantics: existing directory => dst/basename(src). */
@@ -1648,7 +2070,8 @@ typedef struct {
     bool oom;
 } PreflightCtx;
 
-static void walk_preflight(PreflightCtx *ctx, const char *path, int depth);
+static void walk_preflight_at(PreflightCtx *ctx, int parent_fd,
+                              const char *name, int depth);
 
 static int preflight_push(PreflightCtx *ctx, const struct stat *st) {
     for (size_t i = 0; i < ctx->vis_count; i++) {
@@ -1683,16 +2106,17 @@ static void preflight_pop(PreflightCtx *ctx) {
     if (ctx->vis_count > 0) ctx->vis_count--;
 }
 
-static void stat_one_preflight(PreflightCtx *ctx, const char *path,
-                               const struct stat *st, int depth) {
+static void stat_one_preflight(PreflightCtx *ctx, int parent_fd,
+                               const char *name, const struct stat *st,
+                               int depth) {
     AtxPreflight *out = ctx->out;
     if (S_ISLNK(st->st_mode) && ctx->follow) {
         struct stat tst;
-        if (stat(path, &tst) != 0) {
+        if (fstatat(parent_fd, name, &tst, 0) != 0) {
             out->unreadable++;
             return;
         }
-        stat_one_preflight(ctx, path, &tst, depth);
+        stat_one_preflight(ctx, parent_fd, name, &tst, depth);
         return;
     }
     if (S_ISDIR(st->st_mode)) {
@@ -1702,13 +2126,13 @@ static void stat_one_preflight(PreflightCtx *ctx, const char *path,
         }
         out->dirs++;
         out->entries++;
-        if (access(path, R_OK | X_OK) != 0) out->unreadable++;
+        if (faccessat(parent_fd, name, R_OK | X_OK, 0) != 0) out->unreadable++;
         bool tracked = false;
         if (ctx->follow) {
             if (preflight_push(ctx, st) != 0) return;
             tracked = true;
         }
-        walk_preflight(ctx, path, depth + 1);
+        walk_preflight_at(ctx, parent_fd, name, depth + 1);
         if (tracked) preflight_pop(ctx);
         return;
     }
@@ -1717,24 +2141,34 @@ static void stat_one_preflight(PreflightCtx *ctx, const char *path,
     if (S_ISLNK(st->st_mode)) return; /* copied as a symlink, no data bytes */
     if (S_ISREG(st->st_mode)) {
         out->bytes += (uint64_t)st->st_size;
-        if (access(path, R_OK) != 0) out->unreadable++;
+        if (faccessat(parent_fd, name, R_OK, 0) != 0) out->unreadable++;
     } else {
         out->unsupported++;
         out->bytes += (st->st_size > 0) ? (uint64_t)st->st_size : 0;
     }
 }
 
-static void walk_preflight(PreflightCtx *ctx, const char *path, int depth) {
+static void walk_preflight_at(PreflightCtx *ctx, int parent_fd,
+                              const char *name, int depth) {
     AtxPreflight *out = ctx->out;
     if (depth > MAX_PREFLIGHT_DEPTH) {
         out->unsupported++;
         return;
     }
-    DIR *d = opendir(path);
-    if (!d) {
+    int flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY;
+    if (!ctx->follow) flags |= O_NOFOLLOW;
+    int fd = openat(parent_fd, name, flags);
+    if (fd < 0) {
         out->unreadable++;
         return;
     }
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        out->unreadable++;
+        return;
+    }
+    int dfd = dirfd(d);
     for (;;) {
         if (ctx->oom) break;
         errno = 0;
@@ -1745,22 +2179,15 @@ static void walk_preflight(PreflightCtx *ctx, const char *path, int depth) {
         }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
-        AtxError ignored;
-        atx_error_clear(&ignored);
-        char *child = atx_path_join(path, de->d_name, &ignored);
-        if (!child) {
-            out->unreadable++;
-            continue;
-        }
         struct stat st;
-        int rc = ctx->follow ? stat(child, &st) : lstat(child, &st);
+        int rc = fstatat(dfd, de->d_name, &st,
+                         ctx->follow ? 0 : AT_SYMLINK_NOFOLLOW);
         if (rc != 0) {
             if (errno == ENOENT) out->missing++;
             else out->unreadable++;
         } else {
-            stat_one_preflight(ctx, child, &st, depth);
+            stat_one_preflight(ctx, dfd, de->d_name, &st, depth);
         }
-        free(child);
     }
     closedir(d);
 }
@@ -1824,7 +2251,7 @@ int atx_op_preflight(const AtxPreflightRequest *req, AtxPreflight *out,
         ctx.out = out;
         ctx.follow = req->follow_symlinks;
         ctx.recursive = req->recursive;
-        stat_one_preflight(&ctx, src, &sst, 0);
+        stat_one_preflight(&ctx, AT_FDCWD, src, &sst, 0);
         free(ctx.devs);
         free(ctx.inos);
         if (ctx.oom) {

@@ -435,6 +435,56 @@ static void test_copy_tree(const char *root) {
     opts.follow_symlinks = false;
     CHECK(atx_op_copy(rl, rdst, &opts, NULL, &err) == 0);
     CHECK(is_link(rdst));
+
+    /* Fresh-tree fast path preserves dir/file modes and timestamps. */
+    char msrc[800], mdst[800], msub[800], mfile[800];
+    snprintf(msrc, sizeof msrc, "%s/meta-src", base);
+    snprintf(msub, sizeof msub, "%s/meta-src/sub", base);
+    snprintf(mfile, sizeof mfile, "%s/meta-src/sub/f.txt", base);
+    put_file(mfile, "meta\n");
+    CHECK(chmod(msub, 0750) == 0);
+    CHECK(chmod(mfile, 0640) == 0);
+    struct timespec mts[2];
+    mts[0].tv_sec = 1000000000;
+    mts[0].tv_nsec = 0;
+    mts[1].tv_sec = 1000000123;
+    mts[1].tv_nsec = 0;
+    CHECK(utimensat(AT_FDCWD, mfile, mts, 0) == 0);
+    snprintf(mdst, sizeof mdst, "%s/meta-dst", base);
+    opts.durable = true;
+    atx_error_clear(&err);
+    CHECK(atx_op_copy(msrc, mdst, &opts, NULL, &err) == 0);
+    snprintf(p, sizeof p, "%s/meta-dst/sub/f.txt", base);
+    s = get_file(p);
+    CHECK_STR(s, "meta\n");
+    free(s);
+    struct stat st;
+    snprintf(p, sizeof p, "%s/meta-dst/sub", base);
+    CHECK(stat(p, &st) == 0 && ((st.st_mode & 07777) == 0750));
+    snprintf(p, sizeof p, "%s/meta-dst/sub/f.txt", base);
+    CHECK(stat(p, &st) == 0 && ((st.st_mode & 07777) == 0640));
+    CHECK(st.st_mtim.tv_sec == 1000000123);
+    opts.durable = false;
+
+    /* Cancellation mid-tree leaves no destination or temp leftovers. */
+    char *bigtree = NULL;
+    (void)bigtree;
+    char ctree[800], ctree_dst[800];
+    snprintf(ctree, sizeof ctree, "%s/cancel-tree", base);
+    CHECK(atx_op_mkdir(ctree, true, &err) == 0);
+    for (int i = 0; i < 8; i++) {
+        snprintf(p, sizeof p, "%s/cancel-tree/f%d.txt", base, i);
+        put_file(p, "cancel me\n");
+    }
+    snprintf(ctree_dst, sizeof ctree_dst, "%s/cancel-tree-dst", base);
+    CancelState cts = { 0, 2 };
+    AtxJob cjob = { .userdata = &cts, .is_canceled = cancel_cb,
+                    .progress = NULL };
+    atx_error_clear(&err);
+    CHECK(atx_op_copy(ctree, ctree_dst, &opts, &cjob, &err) != 0);
+    CHECK(err.code == ATX_ERR_CANCELED);
+    CHECK(!exists(ctree_dst));
+    CHECK(list_count(base, ".atex.tmp.") == 0);
 }
 
 static void test_rename_move(const char *root) {

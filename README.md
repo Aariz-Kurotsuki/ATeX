@@ -69,8 +69,11 @@ kernel features degrade to plain POSIX without changing correctness; see
 `atex --caps`.
 
 Benchmark (`make bench`): 10,000-file scan+sort ~8 ms, stat all ~8-15 ms,
-single sort ~4-6 ms; 64 MiB copy ~40 ms (~1.5 GB/s) and 2,000 small-file tree
-copy ~76 ms.
+single sort ~3-6 ms; 64 MiB copy ~35-60 ms depending on filesystem cache,
+and 2,000 small-file tree copy ~97 ms on btrfs (~34 ms on tmpfs), slightly
+faster than `cp -a`. On the
+same 2,000-file tree, recursive delete ties `rm -rf` (~50 ms) and `preflight`
+ties `find | wc -l` (~4.3 ms) while also counting bytes and checking free space.
 
 ### Safe file operations
 
@@ -85,6 +88,11 @@ copy ~76 ms.
 - `preflight` reports entry/file/dir counts, bytes, conflicts, missing and
   unreadable entries, unsupported types, and free space without changing
   anything.
+- Recursive copies build the tree through directory fds in a private temp
+  directory (`0700`), then install the whole tree with one atomic rename; this
+  avoids per-file temp files and path re-resolution while keeping the
+  destination invisible until complete. Single-file copies still use a temp
+  file plus atomic rename.
 - Cancellation checks run between chunks and entries; canceled operations
   remove their partial temp files and never leave a partial destination.
 
