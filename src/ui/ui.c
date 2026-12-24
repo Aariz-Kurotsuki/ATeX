@@ -35,6 +35,7 @@
 #include "ui/chooser.h"
 #include "ui/portal.h"
 #include "ui/fileview.h"
+#include "ui/terminal.h"
 #include "watch/watch.h"
 
 typedef struct {
@@ -96,6 +97,15 @@ typedef struct {
     size_t sb_pending_idx;
     GtkWidget *status_left, *status_right;
     GtkWidget *status_spinner;
+    GtkWidget *term_revealer;
+    GtkWidget *term_holder;
+    GtkWidget *term_widget;
+    GtkWidget *term_path;
+    GtkWidget *term_btn;
+    GtkWidget *term_item;
+    GtkWidget *settings_terminal_check;
+    AtxTerminal *terminal;
+    bool syncing_terminal;
     guint status_idle;
     guint scan_gen;
     bool scan_busy;
@@ -227,6 +237,174 @@ static void ui_publish_status(AtxUi *ui) {
     if (!ui || ui->destroying || ui->status_idle) return;
     ui->status_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
                                       ui_publish_status_idle, ui, NULL);
+}
+
+/* ---------------- embedded terminal panel ---------------- */
+
+static void ui_config_save_quiet(AtxUi *ui) {
+    if (!ui) return;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_config_save(&ui->cfg, &ui->dirs, &err) != 0) {
+        char msg[640];
+        snprintf(msg, sizeof msg, "Could not save settings: %s",
+                 err.message[0] ? err.message : "unknown error");
+        ui_set_status(ui, NULL, msg);
+    }
+}
+
+static void ui_terminal_sync_controls(AtxUi *ui) {
+    if (!ui) return;
+    bool want = ui->cfg.terminal && ui->term_revealer &&
+                atx_terminal_available();
+    ui->syncing_terminal = true;
+    if (ui->term_btn)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->term_btn), want);
+    if (ui->term_item)
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->term_item),
+                                       want);
+    if (ui->settings_terminal_check)
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(ui->settings_terminal_check), want);
+    ui->syncing_terminal = false;
+}
+
+static void ui_terminal_update_path(AtxUi *ui) {
+    if (!ui || !ui->term_path) return;
+    const char *dir = ui->terminal ? atx_terminal_cwd(ui->terminal)
+                                    : (ui->nav.current ? ui->nav.current : "");
+    char *disp = display_for_path(dir && dir[0] ? dir : "", ui->dirs.home);
+    gtk_label_set_text(GTK_LABEL(ui->term_path), disp ? disp : "");
+    g_free(disp);
+}
+
+static void ui_terminal_widget_destroyed(GtkWidget *widget, gpointer data) {
+    AtxUi *ui = data;
+    if (!ui) return;
+    if (ui->term_widget == widget) ui->term_widget = NULL;
+    ui->terminal = NULL;
+}
+
+static void ui_terminal_destroy(AtxUi *ui) {
+    if (!ui) return;
+    GtkWidget *tw = ui->term_widget;
+    ui->term_widget = NULL;
+    ui->terminal = NULL;
+    if (tw) gtk_widget_destroy(tw);
+    if (ui->term_revealer)
+        gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), FALSE);
+}
+
+static void ui_terminal_exited(AtxTerminal *term, int status, gpointer data) {
+    (void)term;
+    AtxUi *ui = data;
+    if (!ui || ui->destroying) return;
+    char msg[96];
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code == 0)
+            snprintf(msg, sizeof msg, "Terminal exited");
+        else
+            snprintf(msg, sizeof msg, "Terminal exited (%d)", code);
+    } else if (WIFSIGNALED(status)) {
+        snprintf(msg, sizeof msg, "Terminal stopped");
+    } else {
+        snprintf(msg, sizeof msg, "Terminal exited");
+    }
+    ui_set_status(ui, NULL, msg);
+}
+
+static void ui_terminal_set_visible(AtxUi *ui, bool visible, const char *cwd,
+                                    bool persist) {
+    if (!ui || !ui->term_revealer) return;
+    if (visible) {
+        if (!atx_terminal_available()) {
+            ui->cfg.terminal = false;
+            ui_terminal_sync_controls(ui);
+            ui_set_status(ui, NULL,
+                          "Terminal support unavailable (built without libvterm)");
+            return;
+        }
+        if (!ui->terminal) {
+            const char *dir = cwd && cwd[0]
+                                  ? cwd
+                                  : (ui->nav.current && ui->nav.current[0]
+                                         ? ui->nav.current
+                                         : ui->dirs.home);
+            ui->terminal = atx_terminal_new(&ui->cfg, dir);
+            if (!ui->terminal) {
+                ui->cfg.terminal = false;
+                ui_terminal_sync_controls(ui);
+                ui_set_status(ui, NULL, "Could not start terminal");
+                return;
+            }
+            GtkWidget *tw = atx_terminal_widget(ui->terminal);
+            if (tw && ui->term_holder) {
+                ui->term_widget = tw;
+                g_signal_connect(tw, "destroy",
+                                 G_CALLBACK(ui_terminal_widget_destroyed), ui);
+                gtk_box_pack_start(GTK_BOX(ui->term_holder), tw, TRUE, TRUE, 0);
+                gtk_widget_show_all(tw);
+            }
+            atx_terminal_set_exit_callback(ui->terminal, ui_terminal_exited,
+                                           ui);
+            atx_terminal_apply_config(ui->terminal, &ui->cfg);
+        }
+        ui->cfg.terminal = true;
+        gtk_widget_set_visible(ui->term_revealer, TRUE);
+        gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), TRUE);
+        ui_terminal_update_path(ui);
+        ui_terminal_sync_controls(ui);
+        if (ui->terminal) {
+            if (ui->term_widget) gtk_widget_grab_focus(ui->term_widget);
+            atx_terminal_focus(ui->terminal);
+        }
+        if (persist) ui_config_save_quiet(ui);
+    } else {
+        bool was = ui->terminal != NULL || ui->cfg.terminal ||
+                   (ui->term_revealer &&
+                    gtk_revealer_get_reveal_child(
+                        GTK_REVEALER(ui->term_revealer)));
+        ui_terminal_destroy(ui);
+        ui->cfg.terminal = false;
+        ui_terminal_sync_controls(ui);
+        if (was && persist) ui_config_save_quiet(ui);
+    }
+}
+
+static void ui_terminal_btn_toggled(GtkToggleButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    if (!ui || ui->syncing_terminal) return;
+    ui_terminal_set_visible(ui, gtk_toggle_button_get_active(btn),
+                            ui->nav.current, true);
+}
+
+static void ui_terminal_menu_toggled(GtkCheckMenuItem *item, gpointer data) {
+    AtxUi *ui = data;
+    if (!ui || ui->syncing_terminal) return;
+    ui_terminal_set_visible(ui, gtk_check_menu_item_get_active(item),
+                            ui->nav.current, true);
+}
+
+static void ui_settings_terminal_toggled(GtkToggleButton *btn, gpointer data) {
+    AtxUi *ui = data;
+    if (!ui || ui->settings_syncing || ui->syncing_terminal) return;
+    ui_terminal_set_visible(ui, gtk_toggle_button_get_active(btn),
+                            ui->nav.current, false);
+}
+
+static void ui_terminal_restart_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui || !ui->terminal) return;
+    atx_terminal_restart(ui->terminal, ui->nav.current);
+    ui_terminal_update_path(ui);
+    atx_terminal_focus(ui->terminal);
+}
+
+static void ui_terminal_close_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    ui_terminal_set_visible(data, false, NULL, true);
 }
 
 static void ui_spinner_set(AtxUi *ui, bool busy) {
@@ -2923,7 +3101,17 @@ static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data) {
 static void ui_ctx_open_terminal(GtkMenuItem *item, gpointer data) {
     (void)item;
     AtxUi *ui = data;
+    if (!ui) return;
     const char *dir = ui->nav.current;
+    struct stat st;
+    if (ui->ctx_target && stat(ui->ctx_target, &st) == 0 &&
+        S_ISDIR(st.st_mode))
+        dir = ui->ctx_target;
+    if (atx_terminal_available() && ui->term_revealer) {
+        if (!dir || !dir[0]) dir = ui->dirs.home;
+        ui_terminal_set_visible(ui, true, dir, true);
+        return;
+    }
     if (!dir || !dir[0]) return;
     static const char *const terms[] = {
         "x-terminal-emulator", "gnome-terminal", "konsole",
@@ -3530,6 +3718,11 @@ static gboolean ui_key_press(GtkWidget *widget, GdkEventKey *ev,
     }
     if (ev->keyval == GDK_KEY_F5) {
         ui_reload(ui);
+        return TRUE;
+    }
+    if (ctrl && shift && (ev->keyval == GDK_KEY_t || ev->keyval == GDK_KEY_T) &&
+        !(ev->state & GDK_MOD1_MASK)) {
+        ui_terminal_set_visible(ui, !ui->cfg.terminal, ui->nav.current, true);
         return TRUE;
     }
     if (ev->keyval == GDK_KEY_BackSpace || ev->keyval == GDK_KEY_Alt_L ||
@@ -5202,6 +5395,10 @@ static void ui_settings_sync_controls(AtxUi *ui) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->settings_hidden_check),
                                      ui->cfg.show_hidden);
     }
+    if (ui->settings_terminal_check) {
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(ui->settings_terminal_check), ui->cfg.terminal);
+    }
     if (ui->settings_transparency_scale) {
         int t = ui->cfg.header_transparency;
         if (t < 0) t = 0;
@@ -5394,6 +5591,8 @@ static void ui_settings_reset_layout(GtkButton *btn, gpointer data) {
     (void)btn;
     AtxUi *ui = data;
     if (ui->cfg.show_hidden) ui_hidden_apply(ui, false);
+    if (ui->cfg.terminal || ui->terminal)
+        ui_terminal_set_visible(ui, false, NULL, false);
     ui->cfg.icon_size = 88;
     ui->cfg.density = ATX_DENSITY_NORMAL;
     ui->cfg.sidebar_width = 214;
@@ -5435,6 +5634,7 @@ static void ui_settings_destroyed(GtkWidget *widget, gpointer data) {
     ui->settings_sidebar_value = NULL;
     ui->settings_view_combo = NULL;
     ui->settings_hidden_check = NULL;
+    ui->settings_terminal_check = NULL;
     ui->settings_transparency_scale = NULL;
     ui->settings_transparency_value = NULL;
     ui->settings_blur_check = NULL;
@@ -5654,6 +5854,19 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
     ui_settings_row(layout_page, "Hidden files", hidden);
     ui->settings_hidden_check = hidden;
 
+    GtkWidget *term_check = gtk_check_button_new_with_label(
+        "Show embedded terminal panel (Ctrl+Shift+T)");
+    if (!atx_terminal_available()) {
+        gtk_widget_set_sensitive(term_check, FALSE);
+        gtk_widget_set_tooltip_text(
+            term_check, "Built without libvterm — terminal panel unavailable");
+    }
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(term_check),
+                                 ui->cfg.terminal);
+    gtk_widget_set_halign(term_check, GTK_ALIGN_START);
+    ui_settings_row(layout_page, "Terminal", term_check);
+    ui->settings_terminal_check = term_check;
+
     GtkWidget *reset_layout = gtk_button_new_with_label("Reset layout defaults");
     gtk_widget_set_halign(reset_layout, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(layout_page), reset_layout, FALSE, FALSE, 4);
@@ -5691,6 +5904,8 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
                      G_CALLBACK(ui_settings_view_changed), ui);
     g_signal_connect(hidden, "toggled",
                      G_CALLBACK(ui_settings_hidden_toggled), ui);
+    g_signal_connect(term_check, "toggled",
+                     G_CALLBACK(ui_settings_terminal_toggled), ui);
     g_signal_connect(trans_scale, "value-changed",
                      G_CALLBACK(ui_settings_transparency_changed), ui);
     g_signal_connect(blur, "toggled",
@@ -6060,6 +6275,13 @@ static void ui_reload_css(const AtxUi *ui) {
         "combobox window.popup menuitem, window.popup menuitem { padding: 6px 10px; color: @atex_text_color; }\n"
         "tooltip, tooltip.background { background-color: @atex_menu_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.8); border-radius: 6px; }\n"
         "tooltip label, tooltip * { color: @atex_text_color; }\n"
+        ".atex-terminal-panel { background-color: @atex_bg_color; color: @atex_text_color; border-top: 1px solid alpha(@atex_border_color, 0.80); }\n"
+        ".atex-terminal-header { padding: 4px 8px; background-color: @atex_status_color; border-bottom: 1px solid alpha(@atex_border_color, 0.45); }\n"
+        ".atex-terminal-header label { font-weight: bold; color: @atex_text_color; }\n"
+        ".atex-terminal-header label.atex-terminal-path { font-weight: normal; color: @atex_text_dim_color; }\n"
+        ".atex-terminal-header button { padding: 2px 5px; min-height: 20px; min-width: 20px; background-image: none; background-color: transparent; border: none; box-shadow: none; color: @atex_text_color; text-shadow: none; -gtk-icon-shadow: none; }\n"
+        ".atex-terminal-header button:hover { background-color: @atex_hover_color; border-radius: 5px; }\n"
+        ".atex-terminal-view { background-color: @atex_bg_color; }\n"
         ".atex-preview { background-color: @atex_surface_color; color: @atex_text_color; border-left: 1px solid alpha(@atex_border_color, 0.85); box-shadow: -6px 0 18px alpha(@atex_text_color, 0.16); }\n"
         ".atex-preview-header { padding: 7px 8px 7px 14px; background-color: @atex_tab_color; color: @atex_text_color; border-bottom: 1px solid alpha(@atex_border_color, 0.45); }\n"
         ".atex-preview-header label { font-weight: bold; color: @atex_text_color; }\n"
@@ -6140,6 +6362,7 @@ static void ui_apply_appearance(AtxUi *ui) {
         atx_file_view_set_density(ATX_FILE_VIEW(ui->view), ui->cfg.density);
         atx_file_view_refresh(ATX_FILE_VIEW(ui->view));
     }
+    if (ui->terminal) atx_terminal_apply_config(ui->terminal, &ui->cfg);
     ui_apply_sidebar_width(ui);
 }
 
@@ -6424,6 +6647,37 @@ static void ui_build_window(AtxUi *ui) {
                      G_CALLBACK(ui_hidden_btn_toggled), ui);
     gtk_box_pack_start(GTK_BOX(cmd), ui->hidden_btn, FALSE, FALSE, 0);
 
+    ui->term_btn = gtk_toggle_button_new();
+    {
+        GtkWidget *tb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        GtkIconTheme *theme = gtk_icon_theme_get_default();
+        const char *icon = NULL;
+        if (theme && gtk_icon_theme_has_icon(
+                         theme, "utilities-terminal-symbolic"))
+            icon = "utilities-terminal-symbolic";
+        else if (theme &&
+                 gtk_icon_theme_has_icon(theme, "utilities-terminal"))
+            icon = "utilities-terminal";
+        if (icon)
+            gtk_box_pack_start(GTK_BOX(tb),
+                               gtk_image_new_from_icon_name(
+                                   icon, GTK_ICON_SIZE_MENU),
+                               FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(tb), gtk_label_new("Terminal"), FALSE,
+                           FALSE, 0);
+        gtk_widget_show_all(tb);
+        gtk_container_add(GTK_CONTAINER(ui->term_btn), tb);
+    }
+    gtk_button_set_relief(GTK_BUTTON(ui->term_btn), GTK_RELIEF_NONE);
+    gtk_widget_set_tooltip_text(
+        ui->term_btn, "Show/hide embedded terminal (Ctrl+Shift+T)");
+    if (!atx_terminal_available()) gtk_widget_set_sensitive(ui->term_btn, FALSE);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->term_btn),
+                                 ui->cfg.terminal && atx_terminal_available());
+    g_signal_connect(ui->term_btn, "toggled",
+                     G_CALLBACK(ui_terminal_btn_toggled), ui);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->term_btn, FALSE, FALSE, 0);
+
     GtkWidget *more_menu = gtk_menu_new();
     ui_menu_add(more_menu, "Edit location", G_CALLBACK(ui_more_edit_location),
                 ui);
@@ -6434,6 +6688,14 @@ static void ui_build_window(AtxUi *ui) {
     ui_menu_add(more_menu, "Open as Administrator",
                 G_CALLBACK(ui_more_open_admin), ui);
     ui_menu_add(more_menu, "Properties", G_CALLBACK(ui_more_properties), ui);
+    ui->term_item = gtk_check_menu_item_new_with_label("Show terminal panel");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ui->term_item),
+                                   ui->cfg.terminal &&
+                                       atx_terminal_available());
+    if (!atx_terminal_available()) gtk_widget_set_sensitive(ui->term_item, FALSE);
+    g_signal_connect(ui->term_item, "toggled",
+                     G_CALLBACK(ui_terminal_menu_toggled), ui);
+    gtk_menu_shell_append(GTK_MENU_SHELL(more_menu), ui->term_item);
     ui_menu_add(more_menu, "Settings", G_CALLBACK(ui_settings_open), ui);
     ui_menu_sep(more_menu);
     ui_menu_add(more_menu, "About ATEX", G_CALLBACK(ui_more_about), ui);
@@ -6499,6 +6761,46 @@ static void ui_build_window(AtxUi *ui) {
     gtk_overlay_add_overlay(GTK_OVERLAY(content_overlay), ui->preview_revealer);
     gtk_box_pack_start(GTK_BOX(vbox), content_overlay, TRUE, TRUE, 0);
 
+    /* Embedded terminal panel (created on demand, hidden by default) */
+    ui->term_revealer = gtk_revealer_new();
+    gtk_revealer_set_transition_type(GTK_REVEALER(ui->term_revealer),
+                                     GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
+    gtk_revealer_set_transition_duration(GTK_REVEALER(ui->term_revealer), 140);
+    gtk_revealer_set_reveal_child(GTK_REVEALER(ui->term_revealer), FALSE);
+    gtk_widget_set_size_request(ui->term_revealer, -1, 230);
+    GtkWidget *term_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(term_panel),
+                                "atex-terminal-panel");
+    gtk_widget_set_vexpand(term_panel, TRUE);
+    GtkWidget *term_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(term_header),
+                                "atex-terminal-header");
+    GtkWidget *term_label = gtk_label_new("Terminal");
+    gtk_box_pack_start(GTK_BOX(term_header), term_label, FALSE, FALSE, 0);
+    ui->term_path = gtk_label_new("");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ui->term_path),
+                                "atex-terminal-path");
+    gtk_label_set_ellipsize(GTK_LABEL(ui->term_path), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_hexpand(ui->term_path, TRUE);
+    gtk_widget_set_halign(ui->term_path, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(term_header), ui->term_path, TRUE, TRUE, 0);
+    GtkWidget *term_restart =
+        ui_icon_button("view-refresh-symbolic", "Restart", "Restart shell");
+    g_signal_connect(term_restart, "clicked",
+                     G_CALLBACK(ui_terminal_restart_clicked), ui);
+    GtkWidget *term_close =
+        ui_icon_button("window-close-symbolic", "Hide", "Hide terminal");
+    g_signal_connect(term_close, "clicked",
+                     G_CALLBACK(ui_terminal_close_clicked), ui);
+    gtk_box_pack_end(GTK_BOX(term_header), term_close, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(term_header), term_restart, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(term_panel), term_header, FALSE, FALSE, 0);
+    ui->term_holder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_vexpand(ui->term_holder, TRUE);
+    gtk_box_pack_start(GTK_BOX(term_panel), ui->term_holder, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(ui->term_revealer), term_panel);
+    gtk_box_pack_start(GTK_BOX(vbox), ui->term_revealer, FALSE, FALSE, 0);
+
     /* Status bar */
     GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_style_context_add_class(gtk_widget_get_style_context(status),
@@ -6544,6 +6846,7 @@ static void ui_runtime_stop(AtxUi *ui) {
         g_source_remove(ui->status_idle);
         ui->status_idle = 0;
     }
+    ui_terminal_destroy(ui);
     if (ui->sb_idle) {
         g_source_remove(ui->sb_idle);
         ui->sb_idle = 0;
@@ -6564,6 +6867,14 @@ static void ui_runtime_stop(AtxUi *ui) {
     ui->status_spinner = NULL;
     ui->status_left = NULL;
     ui->status_right = NULL;
+    ui->term_revealer = NULL;
+    ui->term_holder = NULL;
+    ui->term_widget = NULL;
+    ui->term_path = NULL;
+    ui->term_btn = NULL;
+    ui->term_item = NULL;
+    ui->settings_terminal_check = NULL;
+    ui->terminal = NULL;
     ui->view = NULL;
     ui->window = NULL;
     ui->search_entry = NULL;
@@ -6681,6 +6992,14 @@ int atx_ui_run(int argc, char **argv, const char *start_path) {
     if (!ui->nav.current) {
         /* Final fallback: root. */
         ui_navigate_at(ui, "/");
+    }
+    if (ui->cfg.terminal) {
+        if (atx_terminal_available())
+            ui_terminal_set_visible(ui, true, ui->nav.current, false);
+        else {
+            ui->cfg.terminal = false;
+            ui_terminal_sync_controls(ui);
+        }
     }
     gtk_widget_grab_focus(ui->view);
     gtk_main();

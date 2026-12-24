@@ -46,6 +46,7 @@ void atx_config_init(AtxConfig *cfg) {
     cfg->durable_copies = false;
     cfg->watch = true;
     cfg->thumbnails = false;
+    cfg->terminal = false;
 }
 
 char *atx_config_path(const AtxDirs *dirs, AtxError *err) {
@@ -258,6 +259,9 @@ static void apply_pair(AtxConfig *cfg, char *key, char *value) {
         (void)parse_bool(value, &cfg->watch);
     } else if (lower_eq(key, "thumbnails")) {
         (void)parse_bool(value, &cfg->thumbnails);
+    } else if (lower_eq(key, "terminal") ||
+               lower_eq(key, "show_terminal")) {
+        (void)parse_bool(value, &cfg->terminal);
     } else if (lower_eq(key, "density")) {
         if (lower_eq(value, "compact") || lower_eq(value, "dense"))
             cfg->density = ATX_DENSITY_COMPACT;
@@ -502,7 +506,8 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      "follow_symlinks=%s\n"
                      "durable_copies=%s\n"
                      "watch=%s\n"
-                     "thumbnails=%s\n",
+                     "thumbnails=%s\n"
+                     "terminal=%s\n",
                      saved.show_hidden ? "true" : "false", sort,
                      saved.sort_descending ? "true" : "false", view, icon_size,
                      density, sidebar_width, saved.theme, saved.color_bg,
@@ -519,7 +524,8 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      saved.follow_symlinks ? "true" : "false",
                      saved.durable_copies ? "true" : "false",
                      saved.watch ? "true" : "false",
-                     saved.thumbnails ? "true" : "false");
+                     saved.thumbnails ? "true" : "false",
+                     saved.terminal ? "true" : "false");
     if (n < 0 || n >= (int)sizeof buf) {
         free(path);
         atx_error_set(err, ATX_ERR_TOO_LARGE, "config too large");

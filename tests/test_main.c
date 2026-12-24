@@ -264,6 +264,7 @@ static void test_config(const char *tmp) {
     CHECK(cfg.durable_copies == false);
     CHECK(cfg.watch == true);
     CHECK(cfg.thumbnails == false);
+    CHECK(cfg.terminal == false);
 
     snprintf(path, sizeof path, "%s/atex/atex.conf", dir);
     char *p = atx_path_dirname_dup(path, &err);
@@ -306,6 +307,7 @@ static void test_config(const char *tmp) {
         "durable_copies = on\n"
         "watch = off\n"
         "thumbnails = true\n"
+        "terminal = yes\n"
         "malformed line without equals\n";
     CHECK(atx_write_file_atomic(path, conf, strlen(conf), &err) == 0);
     CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
@@ -340,6 +342,7 @@ static void test_config(const char *tmp) {
     CHECK(cfg.durable_copies == true);
     CHECK(cfg.watch == false);
     CHECK(cfg.thumbnails == true);
+    CHECK(cfg.terminal == true);
 
     const char *conf2 = "view = compact\nsort = bogus\nshow_hidden = maybe\n";
     CHECK(atx_write_file_atomic(path, conf2, strlen(conf2), &err) == 0);

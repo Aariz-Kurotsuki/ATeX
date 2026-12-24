@@ -60,6 +60,7 @@ typedef struct {
     bool durable_copies;
     bool watch;
     bool thumbnails;
+    bool terminal; /* embedded terminal panel visible */
 } AtxConfig;
 
 void atx_config_init(AtxConfig *cfg);

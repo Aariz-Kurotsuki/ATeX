@@ -105,7 +105,8 @@ status bar, scrollbar and field/button surfaces (also applied to dialogs),
 and a Reset to system theme button; the Layout tab
 adjusts grid icon size (48-128 px, default 88), row density
 (Compact/Normal/Comfortable), sidebar width (160-400 px, default 214),
-startup view (Details/List/Grid) and show-hidden, with Reset layout defaults;
+startup view (Details/List/Grid), show-hidden and the embedded terminal
+panel, with Reset layout defaults;
 the Folder icons tab lists the dedicated folder-icon names. The Theme tab also
 has Header glass controls: Header transparency (0-80%) and Blur behind header
 bars. They affect only the title/tab bar, address/name bar and command bar;
@@ -117,7 +118,14 @@ persists in `$XDG_CONFIG_HOME/atex/atex.conf` (`theme`, all `color_*` keys
 including `color_hover`, `color_selection`, `color_text_dim`, `color_menu`,
 `color_tab`, `color_status`, `color_scrollbar`, `color_field`,
 `header_transparency`, `header_blur`, `density`, `sidebar_width`,
-`icon_size`, `view`, `show_hidden`). The Home/Main Menu Quick
+`icon_size`, `view`, `show_hidden`, `terminal`). The embedded terminal panel
+is off by default (`terminal=false`); toggle it from the command bar, More
+menu, Settings > Layout or `Ctrl+Shift+T`, and close or restart the shell from
+its header. It starts lazily in the current folder, uses a solid themed
+surface (never glass), and its shell is terminated when the panel is hidden
+or the window closes. "Open in Terminal" opens this panel when libvterm is
+available and otherwise falls back to an external terminal emulator.
+The Home/Main Menu Quick
 access view always stays on Grid and ignores layout changes. Home shows a reference-style Quick access section with only pinned
 folders (the six main folders by default: Desktop, Downloads, Documents,
 Pictures, Music, Videos) as horizontal tiles with a pin button and the

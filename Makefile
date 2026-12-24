@@ -33,6 +33,18 @@ GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 2>/dev/null)
 GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 2>/dev/null)
 X11_LIBS := $(shell $(PKG_CONFIG) --libs x11 2>/dev/null || echo -lX11)
 ZLIB_LIBS := $(shell $(PKG_CONFIG) --libs zlib 2>/dev/null || echo -lz)
+# Optional embedded terminal (libvterm). When absent the UI still builds and
+# hides the terminal panel.
+VTERM_OK := $(shell $(PKG_CONFIG) --exists vterm 2>/dev/null && echo 1)
+ifeq ($(VTERM_OK),1)
+  VTERM_CFLAGS := $(shell $(PKG_CONFIG) --cflags vterm 2>/dev/null)
+  VTERM_LIBS := $(shell $(PKG_CONFIG) --libs vterm 2>/dev/null)
+  VTERM_DEFS := -DATX_HAVE_VTERM=1
+else
+  VTERM_CFLAGS :=
+  VTERM_LIBS :=
+  VTERM_DEFS := -DATX_HAVE_VTERM=0
+endif
 ALL_CFLAGS := $(BASEFLAGS) $(if $(NATIVE),$(NATIVE)) $(WARN) $(THREADFLAGS) $(CFLAGS) -DATX_VERSION=\"$(VERSION)\" -Isrc
 LDFLAGS ?=
 LDLIBS ?=
@@ -72,7 +84,7 @@ SRC_STATUS := src/status/status.c
 
 SRC_CLI := src/cli/main.c
 
-SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/portal.c src/ui/ui.c src/ui/main.c
+SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/portal.c src/ui/terminal.c src/ui/ui.c src/ui/main.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_FS := $(SRC_FS:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -84,7 +96,7 @@ OBJ_CLI := $(SRC_CLI:.c=.o)
 OBJ_UI := $(SRC_UI:.c=.o)
 # GTK headers/flags are needed only for the UI objects; the headless core and
 # CLI stay free of desktop dependencies.
-$(OBJ_UI): ALL_CFLAGS += $(GTK_CFLAGS)
+$(OBJ_UI): ALL_CFLAGS += $(GTK_CFLAGS) $(VTERM_CFLAGS) $(VTERM_DEFS)
 OBJ_TESTS := tests/test_main.o tests/test_fs.o tests/test_model.o tests/test_ops.o tests/test_watch.o tests/test_query.o tests/test_status.o tests/test_m7.o tests/test_fallback.o tests/bench_scan.o tests/bench_copy.o
 OBJ_FALLBACK := tests/ops_fallback.o tests/util_fallback.o
 DEPS := $(OBJ_CORE:.o=.d) $(OBJ_FS:.o=.d) $(OBJ_MODEL:.o=.d) $(OBJ_OPS:.o=.d) $(OBJ_WATCH:.o=.d) $(OBJ_QUERY:.o=.d) $(OBJ_STATUS:.o=.d) $(OBJ_CLI:.o=.d) $(OBJ_UI:.o=.d) $(OBJ_TESTS:.o=.d) $(OBJ_FALLBACK:.o=.d)
@@ -104,7 +116,7 @@ atex-ui: $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_WATCH) $(OBJ_QUERY)
 	  echo "error: GTK3 development files not found (pkg-config gtk+-3.0)"; \
 	  exit 1; \
 	fi
-	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_WATCH) $(OBJ_QUERY) $(OBJ_STATUS) $(OBJ_UI) $(GTK_LIBS) $(X11_LIBS) $(ZLIB_LIBS) $(LDLIBS)
+	$(CC) $(ALL_CFLAGS) $(LDFLAGS) -o $@ $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_WATCH) $(OBJ_QUERY) $(OBJ_STATUS) $(OBJ_UI) $(GTK_LIBS) $(X11_LIBS) $(ZLIB_LIBS) $(VTERM_LIBS) -lutil -lm $(LDLIBS)
 
 %.o: %.c
 	$(CC) $(ALL_CFLAGS) -MMD -MP -c -o $@ $<
