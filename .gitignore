@@ -5,6 +5,8 @@
 /tests/run_model_tests
 /tests/run_ops_tests
 /tests/run_watch_tests
+/tests/run_query_tests
+/tests/run_status_tests
 /tests/bench_scan
 /tests/bench_copy
 /tests/*.o

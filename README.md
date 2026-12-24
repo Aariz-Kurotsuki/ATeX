@@ -11,7 +11,7 @@ small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 ```sh
 make              # build ./atex (headless CLI)
 make PORTABLE=1   # build without native CPU tuning
-make test         # run core, filesystem, model, and ops tests
+make test         # run core, filesystem, model, ops, watch, query, and status tests
 make bench        # run scan and copy benchmarks
 make san          # run tests/build with AddressSanitizer + UBSan
 make install      # install atex into /usr/local/bin
@@ -22,7 +22,10 @@ make install      # install atex into /usr/local/bin
 ```
 atex --version
 atex --caps
-atex ls [-a] [-l] [--json] [--sort=name|size|type|modified] [--reverse]
+atex --status [--json]
+atex --json
+atex ls [-a] [-l] [--json] [--filter=PATTERN]
+        [--sort=name|size|type|modified] [--reverse]
         [--no-dirs-first] [PATH]
 atex stat [--json] PATH
 atex places [--json]
@@ -32,6 +35,8 @@ atex mv [--conflict=POLICY] [--durable] [--follow-symlinks] SRC... DST
 atex rm [-r] [--trash] PATH...
 atex preflight [-r] [--follow-symlinks] SRC... DST
 atex watch [--once] [--coalesce=MS] [--timeout=MS] [PATH]
+atex search [--atfind|--scan] [--json] [--hidden] [-i]
+           [--limit=N] [--maxdepth=N] QUERY [PATH]
 ```
 
 The core provides error handling, lexical path helpers, XDG/ATLAS directory
@@ -62,6 +67,7 @@ probes, JSON-safe string escaping, and a read-only filesystem layer:
 | `SEEK_DATA`/`SEEK_HOLE` | Sparse-aware buffered copy | Plain sequential buffered copy |
 | `renameat2(RENAME_NOREPLACE)` | Conflict-safe installs and trash names | `lstat` check + `rename` |
 | Linux inotify, nonblocking + close-on-exec | On-demand `atex watch`/UI refresh signal | Manual/focus refresh with a clear "watch unavailable" reason; no polling loop |
+| `atfind` filename index bridge | `atex search` when an atfind index exists (NUL-streamed, bounded memory) | Bounded, cancellable direct directory scan |
 
 Copy and move use temp files/directories next to the target plus atomic
 `rename`; cross-filesystem moves copy durably, then delete the source only
@@ -124,6 +130,44 @@ copy ~97 ms on btrfs (~34 ms on tmpfs), faster than `cp -a`. On the same
   exits 0 instead of refusing to run). Invalid or missing target paths are
   still normal runtime errors (exit 1).
 
+### Filter, search, and constellation status
+
+- `atex ls --filter=PATTERN` filters the current listing in memory, before any
+  metadata stats are loaded. Matching is smart-case (case-insensitive unless
+  the pattern has an uppercase letter), substring when there are no wildcards,
+  or glob when using `* ? [abc] [a-z] [!abc]`.
+- `atex search [--atfind|--scan] [--json] [--hidden] [-i] [--limit=N]
+  [--maxdepth=N] QUERY [PATH]` searches recursively and streams results one
+  path at a time (never loads the whole result tree). Defaults: hidden entries
+  skipped, `--limit=1000` (0 = unlimited), `--maxdepth=32` (capped at 64).
+  `--json` wraps the stream with `query`, `root`, `results`, `source`
+  (`atfind` or `scan`), `count`, `truncated`, and `canceled`; SIGINT/SIGTERM
+  stop a search cleanly.
+- When an atfind index is present at `$ATFIND_INDEX`, `$ATLAS_FIND_INDEX`, or
+  `<cache>/atfind/index.bin` (cache = `$ATLAS_CACHE_DIR` → `$XDG_CACHE_HOME` →
+  `~/.cache`), search uses `atfind --index ... --in PATH -0 -- QUERY` and
+  filters hidden components to match ATEX defaults. If atfind is missing,
+  fails, or returns no results yet, the direct bounded scan takes over
+  automatically; `--scan` never spawns atfind. No index is ever built or
+  maintained by ATEX, and no daemon is required.
+- `atex --status` (human) and `atex --json` (machine) use the same contract v1
+  serialization written atomically to `<cache>/atex/status.json`:
+  `node`, `contract`, `version`, `present`, `pid`, `updated`, `cwd`, and
+  optional `atfind_present`/`atfind_index`. Publishing is best-effort and never
+  fails the command. The status file lets the statusline or other ATLAS nodes
+  learn ATEX is present and which directory is open without ATEX running; no
+  file contents or listing entries are published.
+
+### Integration (ATLAS constellation)
+
+- **Publishes:** `<cache>/atex/status.json`, `atex --status`, and
+  `atex --json` using the same contract v1 serialization (see
+  `docs/CONTRACT.md`).
+- **Consumes:** optional atfind index/status for search and presence
+  (`atfind_present`); missing or broken atfind degrades to the direct scan.
+- **Hook:** `atex --json` or read `<cache>/atex/status.json`; no daemon,
+  socket, polling loop, or hard dependency.
+
 The navigation model provides places (Home, XDG user dirs from
 `user-dirs.dirs`, root, Trash, GTK bookmarks with percent-decoding, and local
 mounts from `/proc/self/mounts`), bounded back/forward history, Up, and
@@ -133,8 +177,7 @@ they never make startup fail.
 CLI exit codes: `0` success, `1` runtime/filesystem error, `2` usage error.
 Errors include the failing path and reason, never a crash.
 
-optional `atfind` search integration, `status.json`, core hardening, and the
-GTK UI follow in later milestones.
+core freeze/hardening and the GTK3 UI follow in later milestones.
 
 ## Rules
 

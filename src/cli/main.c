@@ -7,6 +7,8 @@
 #include "fs/scan.h"
 #include "model/places.h"
 #include "ops/ops.h"
+#include "query/query.h"
+#include "status/status.h"
 #include "watch/watch.h"
 
 #include <errno.h>
@@ -30,7 +32,8 @@ static void print_usage(FILE *out) {
         "atex %s — ATLAS Explorer\n"
         "Usage: atex COMMAND [OPTIONS] [PATH]\n"
         "\n"
-        "  ls [-a] [-l] [--json] [--sort=name|size|type|modified] [--reverse]\n"
+        "  ls [-a] [-l] [--json] [--filter=PATTERN]\n"
+        "     [--sort=name|size|type|modified] [--reverse]\n"
         "     [--no-dirs-first] [PATH]   list a directory\n"
         "  stat [--json] PATH            show metadata for one path\n"
         "  places [--json]               list places (home, XDG dirs, bookmarks, mounts)\n"
@@ -40,8 +43,12 @@ static void print_usage(FILE *out) {
         "  rm [-r] [--trash] PATH...     delete permanently, or move to trash\n"
         "  preflight [-r] [--follow-symlinks] SRC... DST\n"
         "                                report conflicts, bytes, free space\n"
+        "  search [--atfind|--scan] [--json] [--hidden] [-i]\n"
+        "         [--limit=N] [--maxdepth=N] QUERY [PATH]\n"
+        "                                recursive filename search (atfind if available)\n"
         "  watch [--once] [--coalesce=MS] [--timeout=MS] [PATH]\n"
         "                                print coalesced directory refreshes\n"
+        "  --status [--json]             show/publish ATLAS status (cwd, atfind presence)\n"
         "  --caps                        show detected kernel/filesystem capabilities\n"
         "  -h, --help                    show this help\n"
         "  -V, --version                 show version\n"
@@ -269,6 +276,7 @@ static void json_indent(int depth) {
 
 static int cmd_ls(int argc, char **argv) {
     bool show_hidden = false, long_fmt = false, json = false;
+    const char *filter = NULL;
     AtxListOptions opts;
     atx_list_options_init(&opts);
     const char *path = ".";
@@ -293,6 +301,12 @@ static int cmd_ls(int argc, char **argv) {
                 opts.sort_descending = true;
             } else if (strcmp(arg, "--no-dirs-first") == 0) {
                 opts.dirs_first = false;
+            } else if (strncmp(arg, "--filter=", 9) == 0) {
+                filter = arg + 9;
+                if (!filter[0]) {
+                    fprintf(stderr, "atex: filter pattern must not be empty\n");
+                    return 2;
+                }
             } else if (strncmp(arg, "--sort=", 7) == 0) {
                 const char *v = arg + 7;
                 if (strcmp(v, "name") == 0) opts.sort_key = ATX_SORT_NAME;
@@ -335,6 +349,7 @@ static int cmd_ls(int argc, char **argv) {
         fprintf(stderr, "atex: %s\n", err.message);
         return 1;
     }
+    if (filter) (void)atx_query_filter_listing(&listing, filter, false);
     if (long_fmt) atx_dir_listing_load_stats(&listing);
 
     if (json) {
@@ -853,6 +868,227 @@ static int cmd_preflight(int argc, char **argv) {
     return (pf.missing || pf.unreadable || pf.unsupported) ? 1 : 0;
 }
 
+static bool search_cancelled(void *ud) {
+    (void)ud;
+    return watch_stop != 0;
+}
+
+static int parse_size_arg(const char *v, unsigned long long min,
+                          unsigned long long max, unsigned long long *out) {
+    if (!v || !v[0] || v[0] == '-') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long x = strtoull(v, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || x < min || x > max) return -1;
+    *out = x;
+    return 0;
+}
+
+static int cmd_search(int argc, char **argv) {
+    AtxSearchOptions o;
+    atx_search_options_init(&o);
+    bool json = false, end_opts = false;
+    bool have_query = false, have_path = false;
+    const char *query = NULL, *path = ".";
+    unsigned long long limit = 1000, maxdepth = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            if (strcmp(arg, "--atfind") == 0) {
+                o.backend = ATX_SEARCH_ATFIND;
+            } else if (strcmp(arg, "--scan") == 0) {
+                o.backend = ATX_SEARCH_SCAN;
+            } else if (strcmp(arg, "--json") == 0) {
+                json = true;
+            } else if (strcmp(arg, "--hidden") == 0) {
+                o.hidden = true;
+            } else if (strcmp(arg, "-i") == 0 ||
+                       strcmp(arg, "--ignore-case") == 0) {
+                o.ignore_case = true;
+            } else if (strncmp(arg, "--limit=", 8) == 0) {
+                if (parse_size_arg(arg + 8, 0, 10000000, &limit) != 0) {
+                    fprintf(stderr, "atex: invalid limit: %s\n", arg + 8);
+                    return 2;
+                }
+            } else if (strncmp(arg, "--maxdepth=", 11) == 0) {
+                if (parse_size_arg(arg + 11, 1, 64, &maxdepth) != 0) {
+                    fprintf(stderr, "atex: invalid maxdepth: %s\n", arg + 11);
+                    return 2;
+                }
+            } else {
+                fprintf(stderr, "atex: unknown option: %s\n", arg);
+                return 2;
+            }
+            continue;
+        }
+        if (!have_query) {
+            query = arg;
+            have_query = true;
+        } else if (!have_path) {
+            path = arg;
+            have_path = true;
+        } else {
+            fprintf(stderr, "atex: too many arguments (expected QUERY [PATH])\n");
+            return 2;
+        }
+    }
+    if (!have_query || !query[0]) {
+        fprintf(stderr, "atex: search requires a non-empty QUERY\n");
+        return 2;
+    }
+    o.pattern = query;
+    o.root = path;
+    o.limit = (size_t)limit;
+    if (maxdepth > 0) o.max_depth = (int)maxdepth;
+    o.cancel = search_cancelled;
+    o.cancel_ud = NULL;
+
+    struct sigaction sa, old_int, old_term;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = watch_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    bool have_int = sigaction(SIGINT, &sa, &old_int) == 0;
+    bool have_term = sigaction(SIGTERM, &sa, &old_term) == 0;
+    watch_stop = 0;
+
+    AtxSearch *search = NULL;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_search_open(&search, &o, &err) != 0) {
+        if (have_int) sigaction(SIGINT, &old_int, NULL);
+        if (have_term) sigaction(SIGTERM, &old_term, NULL);
+        report_error(&err);
+        return 1;
+    }
+
+    char *jquery = NULL, *jroot = NULL;
+    if (json) {
+        jquery = atx_json_quote(atx_search_pattern(search), &err);
+        jroot = atx_json_quote(atx_search_root(search), &err);
+        if (!jquery || !jroot) {
+            free(jquery);
+            free(jroot);
+            atx_search_close(search);
+            if (have_int) sigaction(SIGINT, &old_int, NULL);
+            if (have_term) sigaction(SIGTERM, &old_term, NULL);
+            report_error(&err);
+            return 1;
+        }
+        printf("{\"query\": %s, \"root\": %s, \"results\": [", jquery, jroot);
+    }
+    bool first = true;
+    int status = 0;
+    char error_msg[512];
+    error_msg[0] = '\0';
+    for (;;) {
+        char *result = NULL;
+        atx_error_clear(&err);
+        int r = atx_search_next(search, &result, &err);
+        if (r < 0) {
+            if (err.message[0])
+                snprintf(error_msg, sizeof error_msg, "%s", err.message);
+            else
+                snprintf(error_msg, sizeof error_msg, "%s",
+                         atx_error_code_name(err.code));
+            status = 1;
+            break;
+        }
+        if (r == 0) break;
+        if (json) {
+            char *jres = atx_json_quote(result, &err);
+            if (!jres) {
+                snprintf(error_msg, sizeof error_msg, "%s",
+                         err.message[0] ? err.message : "out of memory");
+                status = 1;
+                free(result);
+                break;
+            }
+            printf("%s\n  %s", first ? "" : ",", jres);
+            free(jres);
+        } else {
+            printf("%s\n", result);
+        }
+        fflush(stdout);
+        first = false;
+        free(result);
+    }
+    if (json) {
+        char *jerr = NULL;
+        if (status && error_msg[0]) jerr = atx_json_quote(error_msg, &err);
+        printf("%s], \"source\": \"%s\", \"count\": %zu, \"truncated\": %s, "
+               "\"canceled\": %s",
+               first ? "" : "\n",
+               atx_search_source(search) == ATX_SEARCH_SOURCE_ATFIND
+                   ? "atfind" : "scan",
+               atx_search_count(search),
+               atx_search_truncated(search) ? "true" : "false",
+               atx_search_canceled(search) ? "true" : "false");
+        if (jerr) {
+            printf(", \"error\": %s", jerr);
+            free(jerr);
+        }
+        fputs("}\n", stdout);
+        free(jquery);
+        free(jroot);
+    }
+    if (status && error_msg[0])
+        fprintf(stderr, "atex: %s\n", error_msg);
+    atx_search_close(search);
+    if (have_int) sigaction(SIGINT, &old_int, NULL);
+    if (have_term) sigaction(SIGTERM, &old_term, NULL);
+    return status;
+}
+
+static int cmd_status(int argc, char **argv, bool force_json) {
+    bool json = force_json;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = true;
+        } else {
+            fprintf(stderr, "atex: unknown option for --status: %s\n",
+                    argv[i]);
+            return 2;
+        }
+    }
+    AtxDirs dirs;
+    AtxError err;
+    atx_error_clear(&err);
+    if (atx_dirs_init(&dirs, &err) != 0) {
+        report_error(&err);
+        return 1;
+    }
+    AtxStatus st;
+    if (atx_status_collect(&st, &dirs, NULL, &err) != 0) {
+        report_error(&err);
+        atx_dirs_free(&dirs);
+        return 1;
+    }
+    AtxError perr;
+    atx_error_clear(&perr);
+    if (atx_status_publish(&st, &dirs, &perr) != 0) {
+        fprintf(stderr, "atex: warning: cannot publish status: %s\n",
+                perr.message[0] ? perr.message : "write failed");
+    }
+    char *out = json ? atx_status_to_json(&st, &err)
+                     : atx_status_to_human(&st, &err);
+    if (!out) {
+        report_error(&err);
+        atx_status_clear(&st);
+        atx_dirs_free(&dirs);
+        return 1;
+    }
+    fputs(out, stdout);
+    free(out);
+    atx_status_clear(&st);
+    atx_dirs_free(&dirs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) {
         print_usage(stdout);
@@ -868,6 +1104,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "--caps") == 0) return cmd_caps();
+    if (strcmp(cmd, "--status") == 0)
+        return cmd_status(argc - 2, argv + 2, false);
+    if (strcmp(cmd, "--json") == 0)
+        return cmd_status(argc - 2, argv + 2, true);
     if (strcmp(cmd, "ls") == 0) return cmd_ls(argc - 2, argv + 2);
     if (strcmp(cmd, "stat") == 0) return cmd_stat(argc - 2, argv + 2);
     if (strcmp(cmd, "places") == 0) return cmd_places(argc - 2, argv + 2);
@@ -877,6 +1117,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "rm") == 0) return cmd_rm(argc - 2, argv + 2);
     if (strcmp(cmd, "preflight") == 0) return cmd_preflight(argc - 2, argv + 2);
     if (strcmp(cmd, "watch") == 0) return cmd_watch(argc - 2, argv + 2);
+    if (strcmp(cmd, "search") == 0) return cmd_search(argc - 2, argv + 2);
     fprintf(stderr, "atex: unknown command: %s\n", cmd);
     fprintf(stderr, "Try 'atex --help'.\n");
     return 2;
