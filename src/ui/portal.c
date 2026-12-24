@@ -8,6 +8,7 @@
 
 #include "core/error.h"
 #include "ui/chooser.h"
+#include "ui/ui.h"
 
 #define ATX_PORTAL_NAME "org.freedesktop.impl.portal.desktop.atex"
 #define ATX_PORTAL_PATH "/org/freedesktop/portal/desktop"
@@ -154,6 +155,18 @@ static void handle_file_method(Portal *p, GVariant *parameters,
         if (opts) g_variant_unref(opts);
         return;
     }
+
+    /* Pick up theme/layout changes made in the main explorer without
+     * keeping the long-lived portal process stuck on its startup config. */
+    AtxConfig live_cfg;
+    AtxError cfg_err;
+    atx_error_clear(&cfg_err);
+    if (atx_config_load(&live_cfg, p->dirs, &cfg_err) != 0) {
+        atx_config_init(&live_cfg);
+        atx_error_clear(&cfg_err);
+    }
+    p->cfg = live_cfg;
+    atx_ui_install_theme(&p->cfg);
 
     guint req_reg_id = 0;
     if (handle && g_variant_is_object_path(handle) && p->request_iface) {
@@ -327,6 +340,7 @@ int atx_portal_run(void) {
         atx_config_init(&cfg);
         atx_error_clear(&err);
     }
+    atx_ui_install_theme(&cfg);
     if (portal_start(&dirs, &cfg, true) != 0) {
         atx_dirs_free(&dirs);
         return 1;

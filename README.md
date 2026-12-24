@@ -83,7 +83,8 @@ item count for folders). "Extract to…" opens ATEX's own file/folder chooser
 (quick-access places sidebar, editable path bar, async-scanned file list with
 the same columns and icons, and Cancel/Select actions). The same chooser also
 backs `atex-ui --portal` for XDG portal Open File / Save File requests
-(single or multiple files, folders and Save with a name field). Extraction runs in process on zlib with validated entry paths
+(single or multiple files, folders and Save with a name field). The picker
+uses the same ATEX theme colors and reloads `atex.conf` per request. Extraction runs in process on zlib with validated entry paths
 (no absolute paths, `..`, or symlink escapes), replaces files only after an
 overwrite confirmation, and rejects unsupported or malformed archives with a
 clear error. Details and List share Explorer-style columns (Name, Date

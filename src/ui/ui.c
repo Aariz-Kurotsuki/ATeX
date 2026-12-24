@@ -6113,6 +6113,14 @@ static void ui_install_css(const AtxUi *ui) {
     ui_reload_css(ui);
 }
 
+void atx_ui_install_theme(const AtxConfig *cfg) {
+    AtxUi tmp;
+    memset(&tmp, 0, sizeof tmp);
+    if (cfg) tmp.cfg = *cfg;
+    else atx_config_init(&tmp.cfg);
+    ui_install_css(&tmp);
+}
+
 static void ui_apply_sidebar_width(AtxUi *ui) {
     if (!ui) return;
     int w = ui->cfg.sidebar_width;
