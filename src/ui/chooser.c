@@ -4,6 +4,11 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include <gdk/gdk.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
+
 #include "core/error.h"
 #include "fs/scan.h"
 #include "model/foldericons.h"
@@ -613,6 +618,34 @@ static char **ch_collect_paths(Chooser *ch) {
     return out;
 }
 
+/* Keep the chooser distinguishable from the main file manager window so window
+ * managers can float pickers without floating every ATEX window. */
+static void ch_apply_wayland_app_id(GtkWidget *dialog) {
+#ifdef GDK_WINDOWING_WAYLAND
+    GdkWindow *gw = gtk_widget_get_window(dialog);
+    if (gw && GDK_IS_WAYLAND_WINDOW(gw))
+        gdk_wayland_window_set_application_id(gw, "atex-chooser");
+#else
+    (void)dialog;
+#endif
+}
+
+static gboolean ch_on_dialog_map(GtkWidget *dialog, GdkEvent *event,
+                                 gpointer data) {
+    (void)event;
+    (void)data;
+    ch_apply_wayland_app_id(dialog);
+    return FALSE;
+}
+
+static void ch_set_window_identity(GtkWidget *dialog) {
+    GtkWindow *win = GTK_WINDOW(dialog);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gtk_window_set_wmclass(win, "atex-chooser", "Atex-chooser");
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    g_signal_connect(dialog, "map-event", G_CALLBACK(ch_on_dialog_map), NULL);
+}
+
 bool atx_chooser_active(void) { return active_chooser != NULL; }
 
 void atx_chooser_cancel_active(void) {
@@ -816,6 +849,7 @@ char **atx_chooser_run_paths(const AtxChooserOptions *opts) {
                                "No accessible folder");
     }
 
+    ch_set_window_identity(d);
     gtk_widget_show_all(d);
     gtk_window_present(GTK_WINDOW(d));
     if (ch->name_entry) gtk_widget_grab_focus(ch->name_entry);
