@@ -1,21 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#241d17"/>
-      <stop offset="1" stop-color="#12100e"/>
+    <linearGradient id="bg" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#0a101c"/>
+      <stop offset="0.55" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#04070d"/>
     </linearGradient>
-    <linearGradient id="folder" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffc46b"/>
-      <stop offset="1" stop-color="#e5922f"/>
+    <radialGradient id="halo" cx="0.5" cy="0.48" r="0.62">
+      <stop offset="0" stop-color="#ffb347" stop-opacity="0.26"/>
+      <stop offset="0.55" stop-color="#c97a22" stop-opacity="0.11"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd9a0" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#7fb7ff" stop-opacity="0.16"/>
     </linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e08b25"/>
+      <stop offset="1" stop-color="#b56619"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffe2ab"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffd88a"/>
+      <stop offset="0.45" stop-color="#ffb648"/>
+      <stop offset="1" stop-color="#e58a23"/>
+    </linearGradient>
+    <linearGradient id="lip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff6de" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#ffd88a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="star" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.42" stop-color="#fff4dc"/>
+      <stop offset="1" stop-color="#ffcf85"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffb347" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#ffd08a" stop-opacity="0.9"/>
+      <stop offset="0.7" stop-color="#ffffff" stop-opacity="0.7"/>
+      <stop offset="1" stop-color="#7fb7ff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4.5"/>
+    </filter>
+    <clipPath id="card">
+      <rect x="4" y="4" width="120" height="120" rx="28"/>
+    </clipPath>
+    <clipPath id="frontClip">
+      <path d="M20 58c0-4.4 3.6-8 8-8h72c4.4 0 8 3.6 8 8v30c0 5.5-4.5 10-10 10H30c-5.5 0-10-4.5-10-10z"/>
+    </clipPath>
   </defs>
-  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#bg)"/>
-  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="25.25" fill="none" stroke="#54412c" stroke-width="1.5"/>
-  <path d="M24 43c0-4.4 3.6-8 8-8h22l9 10h33c4.4 0 8 3.6 8 8v34c0 4.4-3.6 8-8 8H32c-4.4 0-8-3.6-8-8z" fill="url(#folder)"/>
-  <path d="M24 56h80v31c0 4.4-3.6 8-8 8H32c-4.4 0-8-3.6-8-8z" fill="#f0a640"/>
-  <path d="M24 56h80" stroke="#8a5316" stroke-width="1.5" opacity="0.55"/>
-  <path d="M41 80l13-13 13 13" fill="none" stroke="#241d17" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M41 90h26" stroke="#241d17" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="84" cy="84" r="6" fill="#241d17"/>
-  <circle cx="84" cy="84" r="2.4" fill="#ffc46b"/>
+
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <g clip-path="url(#card)">
+    <rect x="4" y="4" width="120" height="120" fill="url(#halo)"/>
+    <path d="M4 108c18-6 32-6 50 0s32 6 50 0 18-4 26 0" fill="none" stroke="url(#wave)" stroke-width="1.5" stroke-linecap="round" opacity="0.85"/>
+  </g>
+
+  <!-- folder glow -->
+  <path d="M27 44c0-5 4-9 9-9h18l8 9h32c5 0 9 4 9 9v37c0 5-4 9-9 9H36c-5 0-9-4-9-9z" fill="#ff9e2c" opacity="0.42" filter="url(#soft)"/>
+
+  <!-- folder back + tab -->
+  <path d="M27 44c0-5 4-9 9-9h18c2.2 0 4 .8 5.5 2.3L68 46h28c5 0 9 4 9 9v35H27z" fill="url(#back)"/>
+  <path d="M36 38h17c1.4 0 2.6.5 3.6 1.5L64 46" fill="none" stroke="#ffe0a6" stroke-width="1.4" stroke-linecap="round" opacity="0.5"/>
+
+  <!-- peeking document -->
+  <path d="M34 44c0-2.8 2.2-5 5-5h52c2.8 0 5 2.2 5 5v18H34z" fill="url(#sheet)"/>
+  <path d="M40 44.5h38" stroke="#e9c98f" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>
+  <path d="M40 49.5h26" stroke="#e9c98f" stroke-width="1.3" stroke-linecap="round" opacity="0.4"/>
+
+  <!-- folder front -->
+  <path d="M20 58c0-4.4 3.6-8 8-8h72c4.4 0 8 3.6 8 8v30c0 5.5-4.5 10-10 10H30c-5.5 0-10-4.5-10-10z" fill="url(#front)"/>
+  <g clip-path="url(#frontClip)">
+    <path d="M16 84c16 5 32 6 48 6s32-1 48-6v16H16z" fill="#b56619" opacity="0.22"/>
+  </g>
+  <path d="M28.5 51.6h71c4 0 6.8 2.2 7.6 5.6" fill="none" stroke="url(#lip)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M20 58c0-4.4 3.6-8 8-8h72c4.4 0 8 3.6 8 8v30c0 5.5-4.5 10-10 10H30c-5.5 0-10-4.5-10-10z" fill="none" stroke="#7a4210" stroke-opacity="0.4" stroke-width="1.2"/>
+
+  <!-- embossed explorer star -->
+  <path d="M64 56
+           C66.2 69 72.5 74.2 86 78
+           C72.5 81.8 66.2 87 64 100
+           C61.8 87 55.5 81.8 42 78
+           C55.5 74.2 61.8 69 64 56 Z"
+        fill="#0a101c" opacity="0.92"/>
+  <path d="M64 63
+           C65.6 71.5 69.8 75.5 79 78
+           C69.8 80.5 65.6 84.5 64 93
+           C62.4 84.5 58.2 80.5 49 78
+           C58.2 75.5 62.4 71.5 64 63 Z"
+        fill="url(#star)"/>
+
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="url(#rim)" stroke-width="1.3"/>
 </svg>
