@@ -7,8 +7,11 @@
 /tests/run_watch_tests
 /tests/run_query_tests
 /tests/run_status_tests
+/tests/run_m7_tests
+/tests/run_fallback_tests
 /tests/bench_scan
 /tests/bench_copy
+/tests/bench_copy_fallback
 /tests/*.o
 /tests/*.d
 /src/**/*.o

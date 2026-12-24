@@ -152,6 +152,7 @@ static void test_status_flow(const char *tmp) {
     touch_path(index);
     setenv("ATFIND_INDEX", index, 1);
     AtxStatus st2;
+    atx_status_init(&st2);
     CHECK(atx_status_collect(&st2, &dirs, NULL, &err) == 0);
     CHECK(st2.atfind_present);
     CHECK_STR(st2.atfind_index, index);
@@ -170,8 +171,13 @@ static void test_status_flow(const char *tmp) {
         free(human2);
     }
     CHECK(atx_status_publish(&st2, &dirs, &err) == 0);
-    atx_status_clear(&st2);
     unsetenv("ATFIND_INDEX");
+    /* Re-collecting into the same struct frees prior strings safely. */
+    CHECK(atx_status_collect(&st2, &dirs, "/replaced/dir", &err) == 0);
+    CHECK_STR(st2.cwd, "/replaced/dir");
+    CHECK(!st2.atfind_present);
+    CHECK(st2.atfind_index == NULL);
+    atx_status_clear(&st2);
 
     /* Escaping in cwd and error paths in serialization. */
     AtxStatus st3;

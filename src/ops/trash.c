@@ -105,21 +105,13 @@ static char *pick_trash_name(const char *files_dir, const char *info_dir,
     return NULL;
 }
 
-/* Find the mount point containing path (walk up while device stays the same). */
+/* Find the mount point containing path (walk up while the device stays the
+ * same). The caller passes a directory path on the source device, so the last
+ * directory whose parent is on a different device is the mount point. */
 static char *find_mount_point(const char *path, dev_t dev, AtxError *err) {
     char *cur = atx_path_normalize(path, err);
     if (!cur) return NULL;
-    /* Start from parent if path itself is a file/symlink? Use dirname for
-     * directories? Simply inspect cur and climb while same device. */
     for (;;) {
-        struct stat st;
-        if (stat(cur, &st) != 0) {
-            /* climb anyway if path component vanished */
-            if (strcmp(cur, "/") == 0) break;
-        } else if (st.st_dev != dev) {
-            /* cur crossed into a different fs; use previous child is complex;
-             * the caller passes a directory path of the same device. */
-        }
         if (strcmp(cur, "/") == 0) break;
         char *parent = atx_path_dirname_dup(cur, err);
         if (!parent) { free(cur); return NULL; }
@@ -257,12 +249,33 @@ static char *absolute_original_path(const char *path, AtxError *err) {
     const char *expanded = path;
     char *joined = NULL;
     if (path[0] != '/') {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) {
-            atx_error_set_errno(err, atx_map_errno(errno), errno, path);
-            return NULL;
+        size_t cap = 256;
+        char *cwd = NULL;
+        for (;;) {
+            char *buf = malloc(cap);
+            if (!buf) {
+                atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+                return NULL;
+            }
+            if (getcwd(buf, cap) != NULL) {
+                cwd = buf;
+                break;
+            }
+            int e = errno;
+            free(buf);
+            if (e != ERANGE) {
+                atx_error_set_errno(err, atx_map_errno(e), e, path);
+                return NULL;
+            }
+            if (cap > (size_t)1 << 20) {
+                atx_error_set(err, ATX_ERR_TOO_LARGE,
+                              "current directory path too long");
+                return NULL;
+            }
+            cap *= 2;
         }
         joined = atx_path_join(cwd, expanded, err);
+        free(cwd);
         if (!joined) return NULL;
         expanded = joined;
     }

@@ -173,6 +173,7 @@ static void *stat_worker(void *arg) {
 
 int atx_dir_listing_load_stats(AtxDirListing *listing) {
     if (!listing) return -1;
+    listing->stat_failures = 0;
     int dfd = open_dir_fd(listing->path);
     size_t nthreads = 1;
     long online = sysconf(_SC_NPROCESSORS_ONLN);
@@ -457,8 +458,11 @@ int atx_dir_scan(const char *path, const AtxListOptions *opts,
     size_t cap = 0;
     errno = 0;
     for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(dir);
+        struct dirent *de;
+        do {
+            errno = 0;
+            de = readdir(dir);
+        } while (!de && errno == EINTR);
         if (!de) break;
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;

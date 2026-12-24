@@ -191,18 +191,39 @@ static int make_free_name(const char *target, const char *prefix,
     return 0;
 }
 
+static char *cwd_alloc_ops(AtxError *err) {
+    size_t cap = 256;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) {
+            atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
+            return NULL;
+        }
+        if (getcwd(buf, cap) != NULL) return buf;
+        int e = errno;
+        free(buf);
+        if (e != ERANGE) {
+            atx_error_set_errno(err, atx_map_errno(e), e, "getcwd");
+            return NULL;
+        }
+        if (cap > (size_t)1 << 20) {
+            atx_error_set(err, ATX_ERR_TOO_LARGE,
+                          "current directory path too long");
+            return NULL;
+        }
+        cap *= 2;
+    }
+}
+
 static char *absolute_normalized(const char *path, AtxError *err) {
     char *joined = NULL;
     if (path[0] == '/') {
         joined = atx_strdup(path, err);
     } else {
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) {
-            int e = errno;
-            atx_error_set_errno(err, atx_map_errno(e), e, path);
-            return NULL;
-        }
+        char *cwd = cwd_alloc_ops(err);
+        if (!cwd) return NULL;
         joined = atx_path_join(cwd, path, err);
+        free(cwd);
     }
     if (!joined) return NULL;
     char *norm = atx_path_normalize(joined, err);
@@ -405,8 +426,11 @@ static int remove_entry_at(int parent_fd, const char *name,
         size_t count = 0, cap = 0;
         int rc = 0;
         for (;;) {
-            errno = 0;
-            struct dirent *de = readdir(d);
+            struct dirent *de;
+            do {
+                errno = 0;
+                de = readdir(d);
+            } while (!de && errno == EINTR);
             if (!de) {
                 if (errno != 0) {
                     int e = errno;
@@ -725,7 +749,8 @@ static int write_all_at(int fd, const unsigned char *data, size_t len,
 static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
                      uint64_t size, AtxError *err) {
     if (size == 0) return 0;
-#if defined(__linux__) && defined(FICLONE)
+#if defined(__linux__) && defined(FICLONE) && \
+    !defined(ATX_FORCE_COPY_FALLBACK)
     /* Reflink is instant on btrfs/XFS and preserves sharing; fall through on
      * any failure since the destination is still an empty new file. */
     if (changed_or_canceled(ctx, err)) return -1;
@@ -737,7 +762,8 @@ static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
     }
 #endif
     uint64_t copied = 0;
-#if defined(__linux__) && defined(__NR_copy_file_range)
+#if defined(__linux__) && defined(__NR_copy_file_range) && \
+    !defined(ATX_FORCE_COPY_FALLBACK)
     {
         off_t in_off = 0, out_off = 0;
         int fallback = 0;
@@ -784,8 +810,9 @@ static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
         return -1;
     }
     uint64_t pos = copied;
+#if defined(SEEK_DATA) && defined(SEEK_HOLE) && \
+    !defined(ATX_FORCE_COPY_FALLBACK)
     int sparse_ok = 0;
-#if defined(SEEK_DATA) && defined(SEEK_HOLE)
     errno = 0;
     off_t probe = lseek(sfd, 0, SEEK_DATA);
     if (probe >= 0 || errno == ENXIO) sparse_ok = 1;
@@ -796,7 +823,8 @@ static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
             return -1;
         }
         uint64_t end = size;
-#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+#if defined(SEEK_DATA) && defined(SEEK_HOLE) && \
+    !defined(ATX_FORCE_COPY_FALLBACK)
         if (sparse_ok) {
             off_t data = lseek(sfd, (off_t)pos, SEEK_DATA);
             if (data < 0) {
@@ -863,6 +891,8 @@ static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
             ctx->done += (uint64_t)r;
             atx_job_progress(ctx->job, srcpath, ctx->done, 0, false);
         }
+#if defined(SEEK_DATA) && defined(SEEK_HOLE) && \
+    !defined(ATX_FORCE_COPY_FALLBACK)
         if (sparse_ok) {
             /* Next iteration's SEEK_DATA will skip the hole. Ensure progress
              * even if a filesystem reported a hole at the same pos. */
@@ -875,6 +905,7 @@ static int copy_data(CopyCtx *ctx, const char *srcpath, int sfd, int dfd,
                 if (next >= 0 && (uint64_t)next > pos) pos = (uint64_t)next;
             }
         }
+#endif
     }
     free(buf);
     if (ftruncate(dfd, (off_t)size) != 0) {
@@ -1132,8 +1163,11 @@ static int copy_fresh_dir(CopyCtx *ctx, DIR *dir, int ddirfd,
     char *dchild = NULL;
     size_t pathcap = 0;
     for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(dir);
+        struct dirent *de;
+        do {
+            errno = 0;
+            de = readdir(dir);
+        } while (!de && errno == EINTR);
         if (!de) {
             if (errno != 0) {
                 int e = errno;
@@ -1375,8 +1409,11 @@ static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
             return -1;
         }
         for (;;) {
-            errno = 0;
-            struct dirent *de = readdir(dir);
+            struct dirent *de;
+            do {
+                errno = 0;
+                de = readdir(dir);
+            } while (!de && errno == EINTR);
             if (!de) {
                 if (errno != 0) {
                     int e = errno;
@@ -1438,8 +1475,11 @@ static int copy_directory(CopyCtx *ctx, const char *src, const char *dst,
         }
     } else {
         for (;;) {
-            errno = 0;
-            struct dirent *de = readdir(dir);
+            struct dirent *de;
+            do {
+                errno = 0;
+                de = readdir(dir);
+            } while (!de && errno == EINTR);
             if (!de) {
                 if (errno != 0) {
                     int e = errno;
@@ -1592,17 +1632,20 @@ static int copy_entry_dtype(CopyCtx *ctx, const char *src, const char *dst,
     return copy_entry_depth(ctx, src, dst, depth, err);
 }
 
-/* Resolve dst semantics: existing directory => dst/basename(src). */
+/* Resolve dst semantics: an existing directory (including a symlink that
+ * resolves to a directory supplied as the destination) receives the source
+ * basename. Source entries are still never followed implicitly; only the
+ * explicit destination directory argument is resolved here. */
 static char *resolve_dst(const char *src, const char *dst, AtxError *err) {
     struct stat st;
-    if (lstat(dst, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (stat(dst, &st) == 0 && S_ISDIR(st.st_mode)) {
         char *base = atx_path_basename_dup(src, err);
         if (!base) return NULL;
         char *target = atx_path_join(dst, base, err);
         free(base);
         return target;
     }
-    if (lstat(dst, &st) != 0 && errno != ENOENT && errno != ENOTDIR) {
+    if (stat(dst, &st) != 0 && errno != ENOENT && errno != ENOTDIR) {
         int e = errno;
         atx_error_set_errno(err, atx_map_errno(e), e, dst);
         return NULL;
@@ -2171,8 +2214,11 @@ static void walk_preflight_at(PreflightCtx *ctx, int parent_fd,
     int dfd = dirfd(d);
     for (;;) {
         if (ctx->oom) break;
-        errno = 0;
-        struct dirent *de = readdir(d);
+        struct dirent *de;
+        do {
+            errno = 0;
+            de = readdir(d);
+        } while (!de && errno == EINTR);
         if (!de) {
             if (errno != 0) out->unreadable++;
             break;
@@ -2207,7 +2253,7 @@ int atx_op_preflight(const AtxPreflightRequest *req, AtxPreflight *out,
     }
     memset(out, 0, sizeof *out);
     struct stat dst_st;
-    bool dst_is_dir = lstat(req->dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode);
+    bool dst_is_dir = stat(req->dst, &dst_st) == 0 && S_ISDIR(dst_st.st_mode);
     if (req->nsrcs > 1 && !dst_is_dir) {
         atx_error_set(err, ATX_ERR_NOT_DIR,
                       "%s: target must be an existing directory", req->dst);

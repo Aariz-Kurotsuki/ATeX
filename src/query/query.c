@@ -401,10 +401,24 @@ static int scan_fetch(AtxSearch *s, char **out, AtxError *err) {
             return 0;
         }
         ScanFrame *fr = &s->frames[s->nframes - 1];
-        errno = 0;
-        struct dirent *de = readdir(fr->dir);
+        struct dirent *de;
+        do {
+            errno = 0;
+            de = readdir(fr->dir);
+        } while (!de && errno == EINTR);
         if (!de) {
+            int e = errno;
+            bool root = s->nframes == 1;
             closedir(fr->dir);
+            if (root) {
+                if (e != 0)
+                    atx_error_set_errno(err, ATX_ERR_IO, e, fr->path);
+                free(fr->path);
+                s->nframes--;
+                return e != 0 ? -1 : 0;
+            }
+            /* An unreadable/vanished subtree is skipped; search keeps going
+             * rather than silently aborting all other results. */
             free(fr->path);
             s->nframes--;
             continue;
@@ -416,15 +430,19 @@ static int scan_fetch(AtxSearch *s, char **out, AtxError *err) {
         if (!child) return -1;
         bool isdir = is_dir_entry(child, de);
         int child_depth = fr->depth + 1;
-        if (atx_query_match_name(name, s->pattern, s->opts.ignore_case)) {
-            if (isdir && child_depth < s->max_depth) {
-                (void)scan_push(s, child, child_depth);
+        bool matched =
+            atx_query_match_name(name, s->pattern, s->opts.ignore_case);
+        if (isdir && child_depth < s->max_depth) {
+            if (scan_push(s, child, child_depth) != 0 && errno == ENOMEM) {
+                atx_error_set(err, ATX_ERR_NOMEM,
+                              "out of memory while scanning %s", fr->path);
+                free(child);
+                return -1;
             }
+        }
+        if (matched) {
             *out = child;
             return 1;
-        }
-        if (isdir && child_depth < s->max_depth) {
-            (void)scan_push(s, child, child_depth);
         }
         free(child);
     }
@@ -607,6 +625,10 @@ static int bridge_fetch_raw(AtxSearch *s, char **out, AtxError *err) {
             size_t avail = s->rlen - s->rpos;
             const unsigned char *nul = memchr(start, '\0', avail);
             size_t chunk = nul ? (size_t)(nul - start) : avail;
+            if (chunk == 0) {
+                s->rpos += 1;
+                continue;
+            }
             int ar = token_append(s, (const char *)start, chunk);
             if (ar == -2) {
                 atx_error_set(err, ATX_ERR_NOMEM, "out of memory");
@@ -619,11 +641,14 @@ static int bridge_fetch_raw(AtxSearch *s, char **out, AtxError *err) {
             }
             if (nul) {
                 s->rpos += chunk + 1;
-                if (!s->token) {
-                    char *empty = dup_str("", err);
-                    if (!empty) return -1;
-                    *out = empty;
-                } else {
+                if (s->tlen == 0) {
+                    /* Defensive: ignore empty NUL-separated records. */
+                    free(s->token);
+                    s->token = NULL;
+                    s->tcap = 0;
+                    continue;
+                }
+                {
                     char *item = s->token;
                     s->token = NULL;
                     s->tlen = 0;
@@ -798,6 +823,12 @@ int atx_search_open(AtxSearch **out, const AtxSearchOptions *opts,
         free(s->pattern);
         free(s);
         return -1;
+    }
+    if (s->opts.cancel && s->opts.cancel(s->opts.cancel_ud)) {
+        s->canceled = true;
+        s->source = ATX_SEARCH_SOURCE_SCAN;
+        *out = s;
+        return 0;
     }
 
     if (s->opts.backend != ATX_SEARCH_SCAN) {

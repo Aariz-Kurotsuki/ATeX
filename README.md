@@ -11,9 +11,12 @@ small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 ```sh
 make              # build ./atex (headless CLI)
 make PORTABLE=1   # build without native CPU tuning
-make test         # run core, filesystem, model, ops, watch, query, and status tests
+make test         # run all core, filesystem, model, ops, watch, query, status, hardening, and fallback tests
+make san          # build and run the full test suite under AddressSanitizer + UBSan
 make bench        # run scan and copy benchmarks
-make san          # run tests/build with AddressSanitizer + UBSan
+make bench-fallback # copy benchmark with accelerated paths compiled out
+make headers      # compile each public header standalone
+make minimal      # verify the headless binary links no GTK/D-Bus/GVfs libs
 make install      # install atex into /usr/local/bin
 ```
 
@@ -41,7 +44,10 @@ atex search [--atfind|--scan] [--json] [--hidden] [-i]
 
 The core provides error handling, lexical path helpers, XDG/ATLAS directory
 resolution, optional config loading, atomic file writes, runtime capability
-probes, JSON-safe string escaping, and a read-only filesystem layer:
+probes, JSON-safe string escaping, and a read-only filesystem layer. Public
+module headers under `src/core`, `src/fs`, `src/model`, `src/ops`, `src/watch`,
+`src/query`, and `src/status` compile standalone (`make headers`) and form the
+stable core boundary the GTK3 UI will build on:
 
 - Directory scan reads names and `d_type` only (no stats on the first pass).
   Metadata is loaded lazily; sorting by size/modified loads stats, and a
@@ -78,12 +84,13 @@ a relative `Path=`) and writes `.trashinfo` before moving the entry. Missing
 kernel features degrade to plain POSIX without changing correctness; see
 `atex --caps`.
 
-Benchmark (`make bench`): 10,000-file scan+sort ~7 ms, stat all ~4-6 ms,
-single sort ~3-6 ms; `atex ls -l` on 10,000 files ~18 ms vs `ls -l` ~46 ms;
-64 MiB copy ~35-60 ms depending on filesystem cache, and 2,000 small-file tree
-copy ~97 ms on btrfs (~34 ms on tmpfs), faster than `cp -a`. On the same
-2,000-file tree, recursive delete ties `rm -rf` (~50 ms) and `preflight` ties
-`find | wc -l` (~4.3 ms) while also counting bytes and checking free space.
+Benchmark (`make bench`): 10,000-file scan+sort ~7 ms (portable build
+~9-12 ms), stat all ~4-8 ms, single sort ~3-8 ms; 64 MiB copy ~37-53 ms native
+and ~46-56 ms under the forced POSIX fallback, and 2,000 small-file tree copy
+~37-49 ms in both modes. On the same 2,000-file tree, recursive delete ties
+`rm -rf` (~50 ms) and `preflight` ties `find | wc -l` (~4.3 ms) while also
+counting bytes and checking free space. Full M7 measurements and method are in
+`docs/BENCHMARKS.md`.
 
 ### Safe file operations
 

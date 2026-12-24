@@ -20,7 +20,9 @@ void atx_status_init(AtxStatus *st);
 void atx_status_clear(AtxStatus *st);
 
 /* Gather minimal ATEX state. Consumes optional atfind index presence; never
- * requires atfind. cwd NULL/empty means the process current directory. */
+ * requires atfind. cwd NULL/empty means the process current directory.
+ * st must be initialized with atx_status_init() (or zeroed); prior owned
+ * strings are cleared before collecting, so re-collecting is safe. */
 int atx_status_collect(AtxStatus *st, const AtxDirs *dirs,
                        const char *cwd, AtxError *err);
 

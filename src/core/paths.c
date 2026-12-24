@@ -29,10 +29,14 @@ int atx_path_is_absolute(const char *path) {
     return path && path[0] == '/';
 }
 
-static char *env_abs_dup(const char *name, AtxError *err) {
+/* Returns 0 when the variable is unset/relative (out=NULL), 1 when a valid
+ * absolute value was copied to out, -1 on allocation failure. */
+static int env_abs(const char *name, char **out, AtxError *err) {
+    *out = NULL;
     const char *v = getenv(name);
-    if (!v || !v[0] || v[0] != '/') return NULL;
-    return dup_str(v, err);
+    if (!v || !v[0] || v[0] != '/') return 0;
+    *out = dup_str(v, err);
+    return *out ? 1 : -1;
 }
 
 static char *home_dir(AtxError *err) {
@@ -57,35 +61,35 @@ int atx_dirs_init(AtxDirs *dirs, AtxError *err) {
     dirs->home = home_dir(err);
     if (!dirs->home) goto fail;
 
-    dirs->config_home = env_abs_dup("XDG_CONFIG_HOME", err);
-    if (!dirs->config_home) {
-        if (err && err->code != ATX_OK) goto fail;
+    int r = env_abs("XDG_CONFIG_HOME", &dirs->config_home, err);
+    if (r < 0) goto fail;
+    if (r == 0) {
         dirs->config_home = atx_path_join(dirs->home, ".config", err);
         if (!dirs->config_home) goto fail;
     }
 
-    dirs->data_home = env_abs_dup("XDG_DATA_HOME", err);
-    if (!dirs->data_home) {
-        if (err && err->code != ATX_OK) goto fail;
+    r = env_abs("XDG_DATA_HOME", &dirs->data_home, err);
+    if (r < 0) goto fail;
+    if (r == 0) {
         dirs->data_home = atx_path_join(dirs->home, ".local/share", err);
         if (!dirs->data_home) goto fail;
     }
 
-    dirs->state_home = env_abs_dup("XDG_STATE_HOME", err);
-    if (!dirs->state_home) {
-        if (err && err->code != ATX_OK) goto fail;
+    r = env_abs("XDG_STATE_HOME", &dirs->state_home, err);
+    if (r < 0) goto fail;
+    if (r == 0) {
         dirs->state_home = atx_path_join(dirs->home, ".local/state", err);
         if (!dirs->state_home) goto fail;
     }
 
     /* Family contract: $ATLAS_CACHE_DIR beats XDG_CACHE_HOME. */
-    dirs->cache_home = env_abs_dup("ATLAS_CACHE_DIR", err);
-    if (!dirs->cache_home) {
-        if (err && err->code != ATX_OK) goto fail;
-        dirs->cache_home = env_abs_dup("XDG_CACHE_HOME", err);
+    r = env_abs("ATLAS_CACHE_DIR", &dirs->cache_home, err);
+    if (r < 0) goto fail;
+    if (r == 0) {
+        r = env_abs("XDG_CACHE_HOME", &dirs->cache_home, err);
+        if (r < 0) goto fail;
     }
-    if (!dirs->cache_home) {
-        if (err && err->code != ATX_OK) goto fail;
+    if (r == 0) {
         dirs->cache_home = atx_path_join(dirs->home, ".cache", err);
         if (!dirs->cache_home) goto fail;
     }
@@ -404,8 +408,11 @@ int atx_write_file_atomic(const char *path, const void *data, size_t len,
         saved = errno;
     }
     if (!failed && fsync(fd) != 0) {
-        failed = 1;
-        saved = errno;
+        int fe = errno;
+        if (fe != EINVAL && fe != ENOSYS && fe != EOPNOTSUPP && fe != EROFS) {
+            failed = 1;
+            saved = fe;
+        }
     }
     if (close(fd) != 0 && !failed) {
         failed = 1;

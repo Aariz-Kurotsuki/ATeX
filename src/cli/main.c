@@ -446,6 +446,26 @@ static int cmd_ls(int argc, char **argv) {
     return 0;
 }
 
+static char *readlink_alloc_path(const char *path) {
+    size_t cap = 256;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) return NULL;
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) {
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            buf[n] = '\0';
+            return buf;
+        }
+        free(buf);
+        if (cap > (size_t)1 << 20) return NULL;
+        cap *= 2;
+    }
+}
+
 static int cmd_stat(int argc, char **argv) {
     bool json = false;
     bool end_opts = false;
@@ -503,22 +523,14 @@ static int cmd_stat(int argc, char **argv) {
                e.uid, e.gid, e.nlink, e.ino, e.dev);
         free(qpath); free(jname); free(jkind); free(qmode);
         if (e.kind == ATX_KIND_SYMLINK) {
-            AtxError lerr;
-            atx_error_clear(&lerr);
-            char *target = NULL;
-            /* Standalone entry: readlink directly from the given path. */
-            char buf[4096];
-            ssize_t n = readlink(path, buf, sizeof buf - 1);
-            if (n >= 0) {
-                buf[n] = '\0';
-                target = buf;
-            }
+            char *target = readlink_alloc_path(path);
             if (target) {
                 char *jt = atx_json_quote(target, &err);
                 if (jt) {
                     printf(", \"target\": %s", jt);
                     free(jt);
                 }
+                free(target);
             }
         }
         puts("}");
@@ -534,11 +546,10 @@ static int cmd_stat(int argc, char **argv) {
         printf("Links: %" PRIu32 "\n", e.nlink);
         free(mode);
         if (e.kind == ATX_KIND_SYMLINK) {
-            char buf[4096];
-            ssize_t n = readlink(path, buf, sizeof buf - 1);
-            if (n >= 0) {
-                buf[n] = '\0';
-                printf("Target: %s\n", buf);
+            char *target = readlink_alloc_path(path);
+            if (target) {
+                printf("Target: %s\n", target);
+                free(target);
             }
         }
     }
@@ -547,12 +558,17 @@ static int cmd_stat(int argc, char **argv) {
 }
 
 static int cmd_places(int argc, char **argv) {
-    bool json = false;
+    bool json = false, end_opts = false;
     for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--json") == 0) {
+        if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = true;
+        } else if (!end_opts && strcmp(argv[i], "--json") == 0) {
             json = true;
-        } else {
+        } else if (!end_opts && argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "atex: unknown option: %s\n", argv[i]);
+            return 2;
+        } else {
+            fprintf(stderr, "atex: places takes no operands\n");
             return 2;
         }
     }
@@ -658,7 +674,7 @@ static int parse_op_args(int argc, char **argv, OpArgs *o,
     *operands = calloc((size_t)argc + 1, sizeof **operands);
     if (!*operands) {
         fprintf(stderr, "atex: out of memory\n");
-        return -1;
+        return -2;
     }
     int n = 0;
     bool end_opts = false;
@@ -701,7 +717,8 @@ static int cmd_cp(int argc, char **argv) {
     memset(&o, 0, sizeof o);
     const char **args = NULL;
     int nargs = 0;
-    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    int op_rc = parse_op_args(argc, argv, &o, &args, &nargs);
+    if (op_rc != 0) return op_rc == -2 ? 1 : 2;
     if (nargs < 2) {
         fprintf(stderr, "atex: cp requires SOURCE... DESTINATION\n");
         free(args);
@@ -742,7 +759,8 @@ static int cmd_mv(int argc, char **argv) {
     memset(&o, 0, sizeof o);
     const char **args = NULL;
     int nargs = 0;
-    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    int op_rc = parse_op_args(argc, argv, &o, &args, &nargs);
+    if (op_rc != 0) return op_rc == -2 ? 1 : 2;
     if (nargs < 2) {
         fprintf(stderr, "atex: mv requires SOURCE... DESTINATION\n");
         free(args);
@@ -830,7 +848,8 @@ static int cmd_preflight(int argc, char **argv) {
     memset(&o, 0, sizeof o);
     const char **args = NULL;
     int nargs = 0;
-    if (parse_op_args(argc, argv, &o, &args, &nargs) != 0) return 2;
+    int op_rc = parse_op_args(argc, argv, &o, &args, &nargs);
+    if (op_rc != 0) return op_rc == -2 ? 1 : 2;
     if (nargs < 2) {
         fprintf(stderr, "atex: preflight requires SOURCE... DESTINATION\n");
         free(args);
@@ -1063,6 +1082,7 @@ static int cmd_status(int argc, char **argv, bool force_json) {
         return 1;
     }
     AtxStatus st;
+    atx_status_init(&st);
     if (atx_status_collect(&st, &dirs, NULL, &err) != 0) {
         report_error(&err);
         atx_dirs_free(&dirs);

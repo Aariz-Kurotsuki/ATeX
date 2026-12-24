@@ -102,7 +102,8 @@ char *atx_strdup(const char *s, AtxError *err) {
 
 
 int atx_rename_noreplace(const char *from, const char *to) {
-#if defined(__linux__) && defined(__NR_renameat2)
+#if defined(__linux__) && defined(__NR_renameat2) && \
+    !defined(ATX_FORCE_RENAME_FALLBACK)
     if (syscall(__NR_renameat2, AT_FDCWD, from, AT_FDCWD, to,
                 RENAME_NOREPLACE) == 0)
         return 0;

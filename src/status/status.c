@@ -73,7 +73,7 @@ int atx_status_collect(AtxStatus *st, const AtxDirs *dirs,
         return -1;
     }
     if (err) atx_error_clear(err);
-    atx_status_init(st);
+    atx_status_clear(st);
     st->pid = (long)getpid();
     st->updated = (int64_t)time(NULL);
     if (cwd && cwd[0]) {
