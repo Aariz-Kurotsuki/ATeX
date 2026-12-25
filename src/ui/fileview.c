@@ -1238,9 +1238,16 @@ static void view_draw_extra_section(AtxFileView *v, cairo_t *cr,
                             sel_bg, 1.0);
         }
         if (sel) {
-            set_source_rgba(cr, sel_bg);
+            GdkRGBA tint = *sel_bg;
+            tint.alpha = 0.16;
+            set_source_rgba(cr, &tint);
             rounded_rect(cr, 8, y + 2, width - 16, row_h - 4, 7.0);
-            cairo_fill(cr);
+            cairo_fill_preserve(cr);
+            GdkRGBA rim = *sel_bg;
+            rim.alpha = 0.45;
+            set_source_rgba(cr, &rim);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
         }
         GdkRGBA fg = sel ? *sel_fg : *text;
         draw_icon(v, cr, it->is_dir ? ATX_KIND_DIR : ATX_KIND_FILE,
@@ -1298,6 +1305,13 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 &sel_bg_fb, &sel_bg);
     atex_lookup(widget, "atex_selection_text_color", "theme_selected_fg_color",
                 &sel_fg_fb, &sel_fg);
+    /* Selected items use a translucent accent tint (the row stays readable
+     * underneath) with a soft accent rim; text keeps the normal foreground. */
+    GdkRGBA sel_tint = sel_bg;
+    sel_tint.alpha = 0.16;
+    GdkRGBA sel_rim = sel_bg;
+    sel_rim.alpha = 0.45;
+    sel_fg = text;
 
     set_source_rgba(cr, &base);
     cairo_paint(cr);
@@ -1376,9 +1390,12 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                                          hover_ease(v->hover_a));
                 }
                 if (sel) {
-                    set_source_rgba(cr, &sel_bg);
+                    set_source_rgba(cr, &sel_tint);
                     rounded_rect(cr, cx + 4, cy + 3, tw - 8, th - 6, 8.0);
-                    cairo_fill(cr);
+                    cairo_fill_preserve(cr);
+                    set_source_rgba(cr, &sel_rim);
+                    cairo_set_line_width(cr, 1.0);
+                    cairo_stroke(cr);
                 }
                 GdkRGBA fg = sel ? sel_fg : text;
                 int ix = cx + pad;
@@ -1407,7 +1424,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                 bool hov = (long)vi == v->hover_idx;
                 GdkRGBA pin_col;
                 if (sel) {
-                    pin_col = sel_fg;
+                    pin_col = sel_bg;
                 } else if (hov) {
                     pin_col = sel_bg;
                 } else {
@@ -1462,9 +1479,12 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
                                          hover_ease(v->hover_a));
                 }
                 if (sel) {
-                    set_source_rgba(cr, &sel_bg);
+                    set_source_rgba(cr, &sel_tint);
                     rounded_rect(cr, cx + 8, cy + 6, cw - 16, ch - 12, 10.0);
-                    cairo_fill(cr);
+                    cairo_fill_preserve(cr);
+                    set_source_rgba(cr, &sel_rim);
+                    cairo_set_line_width(cr, 1.0);
+                    cairo_stroke(cr);
                 }
                 GdkRGBA fg = sel ? sel_fg : text;
                 int icon_pad = v->density == ATX_DENSITY_COMPACT
@@ -1520,11 +1540,14 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
         }
         GdkRGBA fg = sel ? sel_fg : text;
         if (sel) {
-            set_source_rgba(cr, &sel_bg);
+            set_source_rgba(cr, &sel_tint);
             rounded_rect(cr, 4, y + 2, width - 8, row_h - 4, 7.0);
-            cairo_fill(cr);
-            GdkRGBA bar = sel_fg;
-            bar.alpha = 0.55;
+            cairo_fill_preserve(cr);
+            set_source_rgba(cr, &sel_rim);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+            GdkRGBA bar = sel_bg;
+            bar.alpha = 0.85;
             set_source_rgba(cr, &bar);
             rounded_rect(cr, 6, y + 5, 3, row_h - 10, 1.5);
             cairo_fill(cr);
