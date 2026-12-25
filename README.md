@@ -47,6 +47,9 @@ under `icons/` (16 to 512 px). `install-ui` also installs the ATEX XDG portal
 file-chooser backend (`atex.portal` and its D-Bus service). Point
 `org.freedesktop.impl.portal.FileChooser` at `atex` in
 `xdg-desktop-portal/portals.conf` to use ATEX for app file pickers.
+`install-ui` refreshes the desktop and icon caches for real installs;
+`make uninstall` accepts the same `PREFIX`/`DESTDIR` values and refreshes
+them again.
 
 ## Desktop UI (optional)
 

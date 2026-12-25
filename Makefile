@@ -238,6 +238,14 @@ uninstall:
 	@for s in $(ICONSIZES); do \
 	  rm -f "$(DESTDIR)$(ICONROOT)/$${s}x$${s}/apps/atex.png"; \
 	done
+	@if [ -z "$(DESTDIR)" ]; then \
+	  if command -v update-desktop-database >/dev/null 2>&1; then \
+	    update-desktop-database "$(APPDIR)" >/dev/null 2>&1 || true; \
+	  fi; \
+	  if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+	    gtk-update-icon-cache -f -t "$(DATADIR)/icons/hicolor" >/dev/null 2>&1 || true; \
+	  fi; \
+	fi
 
 clean:
 	rm -f atex atex-ui tests/run_tests tests/run_fs_tests tests/run_model_tests tests/run_ops_tests tests/run_watch_tests tests/run_query_tests tests/run_status_tests tests/run_m7_tests tests/run_fallback_tests tests/bench_scan tests/bench_copy tests/bench_copy_fallback $(OBJ_CORE) $(OBJ_FS) $(OBJ_MODEL) $(OBJ_OPS) $(OBJ_WATCH) $(OBJ_QUERY) $(OBJ_STATUS) $(OBJ_CLI) $(OBJ_UI) $(OBJ_TESTS) $(OBJ_FALLBACK) $(DEPS)
