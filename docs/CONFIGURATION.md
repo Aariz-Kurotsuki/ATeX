@@ -41,6 +41,8 @@ dialog closes.
 | `color_bg` … `color_field` | colour | empty | `#rrggbb` or `rrggbb` | 16 palette keys; see below. Invalid values are cleared. |
 | `header_transparency` | integer | `0` | 0–80, clamped | Header bar transparency percentage; a trailing `%` is accepted. |
 | `header_blur` | boolean | `false` | boolean | Ask the compositor to blur behind the header bars. |
+| `sidebar_transparency` | integer | `0` | 0–80, clamped | Sidebar transparency percentage; a trailing `%` is accepted. |
+| `sidebar_blur` | boolean | `false` | boolean | Ask the compositor to blur behind the sidebar. |
 | `confirm_delete` | boolean | `true` | boolean | Ask before moving to Trash or deleting permanently from the UI. |
 | `follow_symlinks` | boolean | `false` | boolean | Follow symlinks during copies (loop detection applies). |
 | `durable_copies` | boolean | `false` | boolean | `fsync` copied files and destination directories. |
@@ -59,8 +61,8 @@ The UI writes keys in this order:
 
 `show_hidden`, `sort`, `sort_descending`, `view`, `icon_size`, `density`,
 `sidebar_width`, `theme`, the sixteen `color_*` keys, `header_transparency`,
-`header_blur`, `confirm_delete`, `follow_symlinks`, `durable_copies`, `watch`,
-`thumbnails`, `terminal`.
+`header_blur`, `sidebar_transparency`, `sidebar_blur`, `confirm_delete`,
+`follow_symlinks`, `durable_copies`, `watch`, `thumbnails`, `terminal`.
 
 ### Palette keys
 
@@ -123,9 +125,11 @@ inside each Black/White family; the accent variants only change `accent`,
 `selection` and `hover` (selection, hover glow and focus details), never the
 window, content or primary text colour.
 
-Header glass controls (`header_transparency`, `header_blur`) are separate from
-the palette and affect only the title/tab bar, address/name bar and command
-bar. See [UI](UI.md#settings-and-themes).
+Panel glass controls (`header_transparency`, `header_blur`,
+`sidebar_transparency`, `sidebar_blur`) are separate from the palette and
+affect only the title/tab bar, address/name bar, command bar and sidebar. The
+file view, preview, terminal, status bar, menus and dialogs stay solid. See
+[UI](UI.md#settings-and-themes).
 
 ## Data files
 
@@ -203,6 +207,8 @@ color_scrollbar=#5b6475
 color_field=#1b1f26
 header_transparency=45
 header_blur=true
+sidebar_transparency=30
+sidebar_blur=true
 confirm_delete=true
 follow_symlinks=false
 durable_copies=false

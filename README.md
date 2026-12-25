@@ -12,7 +12,7 @@ small CLI with no GTK, GVfs, Tracker, D-Bus, or daemon requirements.
 
 | Guide | Contents |
 | --- | --- |
-| [Desktop UI](docs/UI.md) | Layout, navigation, sidebar, Quick access, views, preview, menus, settings/themes, header glass, extraction, file conflicts, limits and troubleshooting. |
+| [Desktop UI](docs/UI.md) | Layout, navigation, sidebar, Quick access, views, preview, menus, settings/themes, panel glass, extraction, file conflicts, limits and troubleshooting. |
 | [Keybindings](docs/KEYBINDINGS.md) | All shortcuts and mouse actions for the window, file view, preview, terminal and picker. |
 | [Configuration](docs/CONFIGURATION.md) | `atex.conf` format, every key/default/range, theme presets, data files and environment variables. |
 | [Embedded terminal](docs/TERMINAL.md) | Terminal panel, shell startup, scrolling, copy/paste, restart/exit, libvterm-less builds. |
@@ -110,9 +110,10 @@ stderr with elapsed timestamps and nothing is logged when the flag is absent.
   Black · Blue, Black · Gold, Black · Rose, White, White · Blue, White · Gold,
   White · Rose — pure black/white canvases where the accent variants tint only
   selection, hover and focus details), plus Light, Dark, Midnight, Nord, Forest
-  and Rose presets, Custom mode with 16 colour pickers also applied to dialogs, header
-  glass controls (Header transparency 0–80% and compositor blur affecting only
-  the title/tab, address and command bars, opaque fallback), layout controls
+  and Rose presets, Custom mode with 16 colour pickers also applied to dialogs,
+  panel glass controls (Header and Sidebar transparency 0–80% and compositor
+  blur affecting only the title/tab, address, command bars and sidebar, opaque
+  content and opaque fallback), layout controls
   (icon size 48–128 px, density, sidebar width 160–400 px, default view, hidden
   files, terminal) and Reset buttons. Everything persists in
   `$XDG_CONFIG_HOME/atex/atex.conf`; see

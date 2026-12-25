@@ -141,6 +141,9 @@ typedef struct {
     GtkWidget *settings_transparency_scale;
     GtkWidget *settings_transparency_value;
     GtkWidget *settings_blur_check;
+    GtkWidget *settings_sidebar_transparency_scale;
+    GtkWidget *settings_sidebar_transparency_value;
+    GtkWidget *settings_sidebar_blur_check;
     bool settings_syncing;
     bool blur_region_set;
 
@@ -6534,6 +6537,24 @@ static void ui_settings_sync_controls(AtxUi *ui) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->settings_blur_check),
                                      ui->cfg.header_blur);
     }
+    if (ui->settings_sidebar_transparency_scale) {
+        int t = ui->cfg.sidebar_transparency;
+        if (t < 0) t = 0;
+        if (t > 80) t = 80;
+        gtk_range_set_value(GTK_RANGE(ui->settings_sidebar_transparency_scale),
+                            t);
+        if (ui->settings_sidebar_transparency_value) {
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d%%", t);
+            gtk_label_set_text(
+                GTK_LABEL(ui->settings_sidebar_transparency_value), buf);
+        }
+    }
+    if (ui->settings_sidebar_blur_check) {
+        gtk_toggle_button_set_active(
+            GTK_TOGGLE_BUTTON(ui->settings_sidebar_blur_check),
+            ui->cfg.sidebar_blur);
+    }
     ui_settings_sync_colors(ui);
     ui->settings_syncing = old;
 }
@@ -6688,6 +6709,30 @@ static void ui_settings_blur_toggled(GtkToggleButton *btn, gpointer data) {
     ui_apply_appearance(ui);
 }
 
+static void ui_settings_sidebar_transparency_changed(GtkRange *range,
+                                                     gpointer data) {
+    AtxUi *ui = data;
+    int pct = (int)(gtk_range_get_value(range) + 0.5);
+    if (pct < 0) pct = 0;
+    if (pct > 80) pct = 80;
+    ui->cfg.sidebar_transparency = pct;
+    if (ui->settings_sidebar_transparency_value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%d%%", pct);
+        gtk_label_set_text(GTK_LABEL(ui->settings_sidebar_transparency_value),
+                           buf);
+    }
+    if (!ui->settings_syncing) ui_apply_appearance(ui);
+}
+
+static void ui_settings_sidebar_blur_toggled(GtkToggleButton *btn,
+                                             gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    ui->cfg.sidebar_blur = gtk_toggle_button_get_active(btn);
+    ui_apply_appearance(ui);
+}
+
 static void ui_settings_reset_theme(GtkButton *btn, gpointer data) {
     (void)btn;
     AtxUi *ui = data;
@@ -6703,6 +6748,8 @@ static void ui_settings_reset_theme(GtkButton *btn, gpointer data) {
     memset(ui->cfg.color_border, 0, sizeof ui->cfg.color_border);
     ui->cfg.header_transparency = 0;
     ui->cfg.header_blur = false;
+    ui->cfg.sidebar_transparency = 0;
+    ui->cfg.sidebar_blur = false;
     ui_apply_appearance(ui);
     ui_settings_sync_controls(ui);
 }
@@ -6758,6 +6805,9 @@ static void ui_settings_destroyed(GtkWidget *widget, gpointer data) {
     ui->settings_transparency_scale = NULL;
     ui->settings_transparency_value = NULL;
     ui->settings_blur_check = NULL;
+    ui->settings_sidebar_transparency_scale = NULL;
+    ui->settings_sidebar_transparency_value = NULL;
+    ui->settings_sidebar_blur_check = NULL;
     ui->settings_syncing = false;
 }
 
@@ -6851,13 +6901,13 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
         g_signal_connect(btn, "color-set",
                          G_CALLBACK(ui_settings_color_changed), ui);
     }
-    ui_settings_heading(theme_page, "Header glass");
+    ui_settings_heading(theme_page, "Panel glass");
     GtkWidget *glass_hint = gtk_label_new(
         "Transparency and blur apply only to the title/tab bar, address/name "
-        "bar and command bar. Individual tabs and all other parts of the "
-        "window stay solid. Blur is provided by your compositor when it "
-        "supports the blur hint; otherwise transparency still works and the "
-        "bars stay solid without a compositor.");
+        "bar, command bar and sidebar. Individual tabs, the file view, "
+        "preview, terminal and status bar stay solid. Blur is provided by "
+        "your compositor when it supports the blur hint; without a "
+        "compositor the panels stay solid.");
     gtk_label_set_line_wrap(GTK_LABEL(glass_hint), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(glass_hint), 46);
     gtk_widget_set_halign(glass_hint, GTK_ALIGN_START);
@@ -6890,6 +6940,34 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
     gtk_widget_set_halign(blur, GTK_ALIGN_START);
     ui_settings_row(theme_page, "Header blur", blur);
     ui->settings_blur_check = blur;
+
+    GtkWidget *strans_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *strans_scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL, 0, 80, 5);
+    gtk_scale_set_value_pos(GTK_SCALE(strans_scale), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(strans_scale),
+                        ui->cfg.sidebar_transparency);
+    gtk_widget_set_hexpand(strans_scale, TRUE);
+    GtkWidget *strans_val = gtk_label_new(NULL);
+    {
+        char vbuf[32];
+        snprintf(vbuf, sizeof vbuf, "%d%%", ui->cfg.sidebar_transparency);
+        gtk_label_set_text(GTK_LABEL(strans_val), vbuf);
+    }
+    gtk_label_set_width_chars(GTK_LABEL(strans_val), 6);
+    gtk_widget_set_halign(strans_val, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(strans_row), strans_scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(strans_row), strans_val, FALSE, FALSE, 0);
+    ui_settings_row(theme_page, "Sidebar transparency", strans_row);
+    ui->settings_sidebar_transparency_scale = strans_scale;
+    ui->settings_sidebar_transparency_value = strans_val;
+    GtkWidget *sblur = gtk_check_button_new_with_label(
+        "Blur behind sidebar (compositor)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(sblur),
+                                 ui->cfg.sidebar_blur);
+    gtk_widget_set_halign(sblur, GTK_ALIGN_START);
+    ui_settings_row(theme_page, "Sidebar blur", sblur);
+    ui->settings_sidebar_blur_check = sblur;
 
     GtkWidget *reset_theme = gtk_button_new_with_label("Reset to system theme");
     gtk_widget_set_halign(reset_theme, GTK_ALIGN_START);
@@ -7030,6 +7108,10 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
                      G_CALLBACK(ui_settings_transparency_changed), ui);
     g_signal_connect(blur, "toggled",
                      G_CALLBACK(ui_settings_blur_toggled), ui);
+    g_signal_connect(strans_scale, "value-changed",
+                     G_CALLBACK(ui_settings_sidebar_transparency_changed), ui);
+    g_signal_connect(sblur, "toggled",
+                     G_CALLBACK(ui_settings_sidebar_blur_toggled), ui);
     g_signal_connect(dlg, "response", G_CALLBACK(ui_settings_response), ui);
     g_signal_connect(dlg, "destroy", G_CALLBACK(ui_settings_destroyed), ui);
     ui_settings_sync_controls(ui);
@@ -7115,9 +7197,10 @@ static bool ui_is_composited(const AtxUi *ui) {
     return gdk_screen_get_rgba_visual(scr) != NULL;
 }
 
-/* Ask a compositor to blur only the top chrome (title/tab bar, nav bar and
- * command bar) via the widely supported _KDE_NET_WM_BLUR_BEHIND_REGION hint.
- * Unsupported compositors simply ignore the property. */
+/* Ask a compositor to blur only the chrome panels (title/tab bar, nav bar,
+ * command bar and sidebar) via the widely supported
+ * _KDE_NET_WM_BLUR_BEHIND_REGION hint. Unsupported compositors simply ignore
+ * the property. */
 static void ui_update_blur_region(AtxUi *ui) {
 #ifdef GDK_WINDOWING_X11
     if (!ui || !ui->window) return;
@@ -7127,9 +7210,12 @@ static void ui_update_blur_region(AtxUi *ui) {
     Window xid = GDK_WINDOW_XID(gw);
     Atom atom = XInternAtom(dpy, "_KDE_NET_WM_BLUR_BEHIND_REGION", False);
     if (!atom) return;
-    bool enable = ui->cfg.header_blur && ui->cfg.header_transparency > 0 &&
-                  ui_is_composited(ui);
-    if (!enable) {
+    bool composited = ui_is_composited(ui);
+    bool hdr = composited && ui->cfg.header_blur &&
+               ui->cfg.header_transparency > 0;
+    bool side = composited && ui->cfg.sidebar_blur &&
+                ui->cfg.sidebar_transparency > 0;
+    if (!hdr && !side) {
         if (ui->blur_region_set) {
             XDeleteProperty(dpy, xid, atom);
             XFlush(dpy);
@@ -7137,10 +7223,13 @@ static void ui_update_blur_region(AtxUi *ui) {
         }
         return;
     }
-    GtkWidget *bars[3] = {ui->headerbar, ui->navrow, ui->cmdbar};
-    unsigned long rects[12];
+    GtkWidget *bars[4] = {ui->headerbar, ui->navrow, ui->cmdbar,
+                          ui->sidebar_scroll};
+    bool wants[4] = {hdr, hdr, hdr, side};
+    unsigned long rects[16];
     int n = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
+        if (!wants[i]) continue;
         GtkWidget *w = bars[i];
         if (!w || !gtk_widget_get_visible(w)) continue;
         int width = gtk_widget_get_allocated_width(w);
@@ -7199,15 +7288,30 @@ static void ui_reload_css(const AtxUi *ui) {
     int transp = cfg ? cfg->header_transparency : 0;
     if (transp < 0) transp = 0;
     if (transp > 80) transp = 80;
-    bool glass = ui_is_composited(ui) && transp > 0;
-    char bar_bg[96];
-    if (glass) {
+    int stransp = cfg ? cfg->sidebar_transparency : 0;
+    if (stransp < 0) stransp = 0;
+    if (stransp > 80) stransp = 80;
+    bool composited = ui_is_composited(ui);
+    bool hdr_glass = composited && transp > 0;
+    bool side_glass = composited && stransp > 0;
+    bool any_glass = hdr_glass || side_glass;
+    char bar_bg[96], side_bg[96], win_bg[96];
+    if (hdr_glass) {
         double alpha = (double)(100 - transp) / 100.0;
         snprintf(bar_bg, sizeof bar_bg, "alpha(@atex_header_color, %.3f)",
                  alpha);
     } else {
         snprintf(bar_bg, sizeof bar_bg, "%s", "@atex_header_color");
     }
+    if (side_glass) {
+        double alpha = (double)(100 - stransp) / 100.0;
+        snprintf(side_bg, sizeof side_bg, "alpha(@atex_sidebar_color, %.3f)",
+                 alpha);
+    } else {
+        snprintf(side_bg, sizeof side_bg, "%s", "@atex_sidebar_color");
+    }
+    snprintf(win_bg, sizeof win_bg, "%s",
+             any_glass ? "transparent" : "@atex_bg_color");
     GString *css = g_string_new(NULL);
     if (custom) {
         const AtxThemePreset *fb = atx_theme_find("light");
@@ -7307,8 +7411,8 @@ static void ui_reload_css(const AtxUi *ui) {
     }
     g_string_append_printf(
         css,
-        "window.atex-window, window.atex-window.background, .atex-window { background-color: @atex_bg_color; background-image: none; color: @atex_text_color; }\n"
-        ".atex-window > box { background-color: @atex_bg_color; }\n"
+        "window.atex-window, window.atex-window.background, .atex-window { background-color: %s; background-image: none; color: @atex_text_color; }\n"
+        ".atex-window > box { background-color: %s; }\n"
         ".atex-window paned, .atex-window paned > box { background-color: transparent; }\n"
         "headerbar.atex-header { min-height: 36px; padding: 4px 8px 0 8px; background-color: %s; background-image: none; color: @atex_text_color; border: none; border-bottom: 1px solid alpha(@atex_border_color, 0.45); box-shadow: none; }\n"
         ".atex-tab { background: @atex_tab_color; color: @atex_text_color; border: 1px solid alpha(@atex_border_color, 0.80); border-bottom: none; border-radius: 8px 8px 0 0; padding: 3px 6px; }\n"
@@ -7331,9 +7435,9 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-cmdbar button:disabled label { color: alpha(@atex_text_color, 0.45); }\n"
         ".atex-cmdbar menubutton arrow { color: @atex_text_color; }\n"
         ".atex-cmdbar separator { background-color: alpha(@atex_border_color, 0.6); }\n"
-        ".atex-sidebar-scroll { background-color: @atex_sidebar_color; background-image: none; border: none; box-shadow: none; }\n"
-        ".atex-sidebar-scroll viewport, .atex-sidebar-scroll list { background-color: @atex_sidebar_color; background-image: none; }\n"
-        ".atex-sidebar { background-color: @atex_sidebar_color; background-image: none; color: @atex_text_color; padding: 4px 0; border: none; }\n"
+        ".atex-sidebar-scroll { background-color: %s; background-image: none; border: none; box-shadow: none; }\n"
+        ".atex-sidebar-scroll viewport, .atex-sidebar-scroll list { background-color: %s; background-image: none; }\n"
+        ".atex-sidebar { background-color: %s; background-image: none; color: @atex_text_color; padding: 4px 0; border: none; }\n"
         ".atex-sidebar row { background-color: transparent; background-image: none; border: none; box-shadow: none; padding: 0; margin: 0 6px; border-radius: 6px; color: @atex_text_color; }\n"
         ".atex-sidebar row:hover { background-color: @atex_hover_color; color: @atex_text_color; }\n"
         ".atex-sidebar row:selected { background-color: alpha(@atex_selection_color, 0.16); color: @atex_text_color; box-shadow: inset 2px 0 0 0 @atex_accent_color; }\n"
@@ -7419,7 +7523,7 @@ static void ui_reload_css(const AtxUi *ui) {
         ".atex-cmdbar button:active, .atex-navrow button:active { box-shadow: inset 0 1px 2px alpha(#000000, 0.18); }\n"
         ".atex-status spinner { color: @atex_accent_color; }\n"
         ".atex-tab button, .atex-preview-header button, .atex-fullscreen-exit { transition: background-color 130ms ease-out, color 130ms ease-out, box-shadow 130ms ease-out; }\n",
-        bar_bg, bar_bg, bar_bg);
+        win_bg, win_bg, bar_bg, bar_bg, bar_bg, side_bg, side_bg, side_bg);
     if (cfg && cfg->density == ATX_DENSITY_COMPACT) {
         g_string_append(
             css,
@@ -7477,10 +7581,12 @@ static void ui_apply_sidebar_width(AtxUi *ui) {
 static void ui_apply_appearance(AtxUi *ui) {
     if (!ui) return;
     atx_ui_debug("appearance: theme=%s density=%d sidebar=%d transparency=%d "
-                 "blur=%d composited=%d terminal=%d",
+                 "blur=%d sidebar_transparency=%d sidebar_blur=%d "
+                 "composited=%d terminal=%d",
                  ui->cfg.theme[0] ? ui->cfg.theme : "system", (int)ui->cfg.density,
                  ui->cfg.sidebar_width, ui->cfg.header_transparency,
-                 ui->cfg.header_blur ? 1 : 0, ui_is_composited(ui) ? 1 : 0,
+                 ui->cfg.header_blur ? 1 : 0, ui->cfg.sidebar_transparency,
+                 ui->cfg.sidebar_blur ? 1 : 0, ui_is_composited(ui) ? 1 : 0,
                  ui->cfg.terminal ? 1 : 0);
     ui_reload_css(ui);
     ui_update_blur_region(ui);

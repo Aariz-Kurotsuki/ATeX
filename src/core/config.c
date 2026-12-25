@@ -41,6 +41,8 @@ void atx_config_init(AtxConfig *cfg) {
     cfg->color_field[0] = '\0';
     cfg->header_transparency = 0;
     cfg->header_blur = false;
+    cfg->sidebar_transparency = 0;
+    cfg->sidebar_blur = false;
     cfg->confirm_delete = true;
     cfg->follow_symlinks = false;
     cfg->durable_copies = false;
@@ -249,6 +251,17 @@ static void apply_pair(AtxConfig *cfg, char *key, char *value) {
         }
     } else if (lower_eq(key, "header_blur")) {
         (void)parse_bool(value, &cfg->header_blur);
+    } else if (lower_eq(key, "sidebar_transparency")) {
+        char *end = NULL;
+        long n = strtol(value, &end, 10);
+        if (end && end != value &&
+            (*end == '\0' || (end[0] == '%' && end[1] == '\0'))) {
+            if (n < 0) n = 0;
+            if (n > 80) n = 80;
+            cfg->sidebar_transparency = (int)n;
+        }
+    } else if (lower_eq(key, "sidebar_blur")) {
+        (void)parse_bool(value, &cfg->sidebar_blur);
     } else if (lower_eq(key, "confirm_delete")) {
         (void)parse_bool(value, &cfg->confirm_delete);
     } else if (lower_eq(key, "follow_symlinks")) {
@@ -468,6 +481,9 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
     int header_transparency = saved.header_transparency;
     if (header_transparency < 0) header_transparency = 0;
     if (header_transparency > 80) header_transparency = 80;
+    int sidebar_transparency = saved.sidebar_transparency;
+    if (sidebar_transparency < 0) sidebar_transparency = 0;
+    if (sidebar_transparency > 80) sidebar_transparency = 80;
     const char *density = saved.density == ATX_DENSITY_COMPACT
                               ? "compact"
                               : (saved.density == ATX_DENSITY_COMFORTABLE
@@ -502,6 +518,8 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      "color_field=%s\n"
                      "header_transparency=%d\n"
                      "header_blur=%s\n"
+                     "sidebar_transparency=%d\n"
+                     "sidebar_blur=%s\n"
                      "confirm_delete=%s\n"
                      "follow_symlinks=%s\n"
                      "durable_copies=%s\n"
@@ -520,6 +538,8 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      saved.color_field,
                      header_transparency,
                      saved.header_blur ? "true" : "false",
+                     sidebar_transparency,
+                     saved.sidebar_blur ? "true" : "false",
                      saved.confirm_delete ? "true" : "false",
                      saved.follow_symlinks ? "true" : "false",
                      saved.durable_copies ? "true" : "false",

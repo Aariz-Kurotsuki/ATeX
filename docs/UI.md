@@ -33,9 +33,9 @@ From top to bottom:
 6. **Status bar** — loading/search spinner, item or selection summary,
    constellation indicator, and a dim secondary label on the right.
 
-Only the title/tab bar, the navigation/address bar and the command bar take the
-optional glass effect. The sidebar, file view, preview, terminal, status bar,
-menus and dialogs always stay solid.
+Only the title/tab bar, the navigation/address bar, the command bar and the
+sidebar take the optional glass effect. The file view, preview, terminal,
+status bar, menus and dialogs always stay solid.
 
 ## Navigation
 
@@ -309,14 +309,17 @@ saved when the dialog closes, and a save failure shows a warning.
   also apply to dialogs. Picking any colour switches to custom mode; the hint
   reads `Pick any color to start a custom palette. Every part of ATEX follows
   these colors.`
-- **Header glass** — Header transparency (0–80% in 5% steps, showing the
-  percentage) and Header blur (`Blur behind header bars (compositor)`), plus
-  Reset to system theme.
+- **Panel glass** — Header transparency and Sidebar transparency (0–80% in
+  5% steps, showing the percentage), Header blur and Sidebar blur
+  (`Blur behind ... (compositor)`), plus Reset to system theme.
 - **How glass works** — transparency and blur affect only the title/tab bar,
-  the address/name bar and the command bar; everything else remains solid. On
-  a compositing window manager those bars become translucent, and when the
-  compositor supports `_KDE_NET_WM_BLUR_BEHIND_REGION` the area behind them is
-  blurred. Without a compositor ATEX falls back to opaque bars.
+  the address/name bar, the command bar and the sidebar; the file view,
+  preview, terminal, status bar, menus and dialogs remain solid. On a
+  compositing window manager the window background becomes transparent and
+  those panels become translucent, while the content paints its own opaque
+  background; when the compositor supports
+  `_KDE_NET_WM_BLUR_BEHIND_REGION` the area behind the enabled panels is
+  blurred. Without a compositor ATEX falls back to opaque panels.
 - **Preset palettes** — each preset is a complete 16-colour set. The values are
   listed in [Configuration](CONFIGURATION.md#theme-presets). `theme=system`
   clears the custom colours and `theme=custom` fills any missing colour from
@@ -444,7 +447,7 @@ bar as `Extraction complete`.
 | --- | --- |
 | UI icon size | 48–128 px (default 88) |
 | UI sidebar width | 160–400 px |
-| Header transparency | 0–80% |
+| Header/sidebar transparency | 0–80% each |
 | UI recursive search | depth 32, 500 results |
 | Preview file size | 64 MiB |
 | Preview decode box | 900×900 (panel request 340×270) |
@@ -458,9 +461,9 @@ bar as `Extraction complete`.
 
 ## Troubleshooting
 
-- **Bars look opaque** — your window manager is not compositing or does not
-  support blur; transparency only applies to the three header bars and falls
-  back to opaque without a compositor.
+- **Panels look opaque** — your window manager is not compositing or does
+  not support blur; transparency only applies to the header bars and sidebar
+  and falls back to opaque without a compositor.
 - **"Terminal support unavailable (built without libvterm)"** — rebuild with
   libvterm development files installed (`make ui`). The terminal controls are
   disabled and "Open in Terminal" falls back to external emulators. See

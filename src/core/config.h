@@ -55,6 +55,8 @@ typedef struct {
     char color_field[ATX_COLOR_LEN];
     int header_transparency; /* percent 0..80, default 0 (opaque) */
     bool header_blur; /* ask compositor to blur behind the header bars */
+    int sidebar_transparency; /* percent 0..80, default 0 (opaque) */
+    bool sidebar_blur; /* ask compositor to blur behind the sidebar */
     bool confirm_delete;
     bool follow_symlinks;
     bool durable_copies;
