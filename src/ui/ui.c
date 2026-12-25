@@ -63,7 +63,7 @@ typedef struct {
     GtkWidget *hidden_btn;
     GtkWidget *view_btns[3];
     GtkWidget *new_btn, *cut_btn, *copy_btn, *paste_btn, *rename_btn;
-    GtkWidget *delete_btn, *extract_btn;
+    GtkWidget *delete_btn, *empty_trash_btn, *extract_btn;
     GtkWidget *sort_btn, *view_btn, *filter_btn, *more_btn, *details_btn;
     GtkWidget *hidden_item;
     GtkWidget *sidebar;
@@ -98,6 +98,9 @@ typedef struct {
     int sb_drop_mode; /* 0 none, 1 above, 2 below, 3 into */
     int sb_pending_cat;
     size_t sb_pending_idx;
+    bool sb_pending_internal;
+    bool sb_pending_copy;
+    char *sb_pending_dest;
     GtkWidget *status_left, *status_right;
     GtkWidget *status_atfind;
     GtkWidget *status_spinner;
@@ -161,6 +164,8 @@ typedef struct {
 } AtxUi;
 
 static void ui_reload(AtxUi *ui);
+static bool ui_start_operation(AtxUi *ui, char **srcs, size_t n,
+                               const char *dest, bool cut, bool clear_clip);
 static void ui_navigate_at(AtxUi *ui, const char *input);
 static void ui_navigate_at_home(AtxUi *ui, const char *input, bool full_home);
 static void ui_loc_popover_hide(AtxUi *ui);
@@ -551,6 +556,23 @@ static void ui_update_atfind_indicator(AtxUi *ui) {
     g_free(path);
 }
 
+static char *ui_trash_root(AtxUi *ui) {
+    if (!ui || !ui->dirs.data_home) return NULL;
+    return atx_path_join(ui->dirs.data_home, "Trash", NULL);
+}
+
+static bool ui_in_trash(AtxUi *ui) {
+    const char *cur = ui ? ui->nav.current : NULL;
+    if (!cur || !ui->dirs.data_home) return false;
+    char *files = atx_path_join(ui->dirs.data_home, "Trash/files", NULL);
+    if (!files) return false;
+    size_t fl = strlen(files);
+    bool in = strcmp(cur, files) == 0 ||
+              (strncmp(cur, files, fl) == 0 && cur[fl] == '/');
+    g_free(files);
+    return in;
+}
+
 static void ui_update_selection(AtxUi *ui) {
     size_t sel_n = 0;
     uint64_t sel_bytes = 0;
@@ -591,6 +613,8 @@ static void ui_update_selection(AtxUi *ui) {
     }
     gtk_label_set_text(GTK_LABEL(ui->status_left), buf);
     bool has_sel = sel_n > 0;
+    if (ui->empty_trash_btn)
+        gtk_widget_set_visible(ui->empty_trash_btn, ui_in_trash(ui));
     if (ui->cut_btn) gtk_widget_set_sensitive(ui->cut_btn, has_sel);
     if (ui->copy_btn) gtk_widget_set_sensitive(ui->copy_btn, has_sel);
     if (ui->rename_btn) gtk_widget_set_sensitive(ui->rename_btn, has_sel);
@@ -3064,6 +3088,135 @@ static void ui_delete_clicked(GtkButton *btn, gpointer data) {
     ui_delete_selected(data, false);
 }
 
+/* Remove every entry in Trash/files permanently, along with Trash/info
+ * metadata. Only runs when the user is viewing the Trash folder. */
+static void ui_empty_trash_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    AtxUi *ui = data;
+    if (!ui || ui->destroying || !ui_in_trash(ui)) return;
+    char *root = ui_trash_root(ui);
+    char *files = root ? atx_path_join(root, "files", NULL) : NULL;
+    char *info = root ? atx_path_join(root, "info", NULL) : NULL;
+    if (!files || !info || !g_file_test(files, G_FILE_TEST_IS_DIR)) {
+        ui_set_status(ui, NULL, "Trash is not available");
+        g_free(files);
+        g_free(info);
+        g_free(root);
+        return;
+    }
+    DIR *d = opendir(files);
+    size_t n = 0;
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            n++;
+        }
+        closedir(d);
+    }
+    if (n == 0) {
+        ui_set_status(ui, NULL, "Trash is already empty");
+        g_free(files);
+        g_free(info);
+        g_free(root);
+        return;
+    }
+    if (ui->cfg.confirm_delete) {
+        char msg[256];
+        snprintf(msg, sizeof msg,
+                 "Permanently delete %zu item%s from Trash? This cannot be "
+                 "undone.",
+                 n, n == 1 ? "" : "s");
+        GtkWidget *dlg = gtk_message_dialog_new(
+            GTK_WINDOW(ui->window),
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO, "%s", msg);
+        ui_tag_dialog(dlg);
+        gtk_window_set_title(GTK_WINDOW(dlg), "Empty Trash");
+        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
+        int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+        gtk_widget_destroy(dlg);
+        if (resp != GTK_RESPONSE_YES) {
+            g_free(files);
+            g_free(info);
+            g_free(root);
+            return;
+        }
+    }
+    AtxDeleteOptions opts;
+    atx_delete_options_init(&opts);
+    opts.recursive = true;
+    opts.permanent = true;
+    char first_err[512] = "";
+    int failures = 0;
+    size_t done = 0;
+    d = opendir(files);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            char *path = atx_path_join(files, de->d_name, NULL);
+            if (!path) continue;
+            AtxError err;
+            atx_error_clear(&err);
+            if (atx_op_delete(path, &opts, NULL, &ui->dirs, &err) != 0) {
+                failures++;
+                if (!first_err[0])
+                    snprintf(first_err, sizeof first_err, "%s",
+                             err.message[0] ? err.message
+                                            : atx_error_code_name(err.code));
+            } else {
+                char *iname =
+                    g_strdup_printf("%s.trashinfo", de->d_name);
+                char *ipath = atx_path_join(info, iname, NULL);
+                if (ipath) (void)unlink(ipath);
+                g_free(ipath);
+                g_free(iname);
+                done++;
+            }
+            g_free(path);
+        }
+        closedir(d);
+    }
+    /* Drop leftover metadata whose file is already gone. */
+    d = opendir(info);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            size_t nl = strlen(de->d_name);
+            if (nl <= strlen(".trashinfo") ||
+                strcmp(de->d_name + nl - strlen(".trashinfo"), ".trashinfo") != 0)
+                continue;
+            char *base = g_strndup(de->d_name, nl - strlen(".trashinfo"));
+            char *fpath = atx_path_join(files, base, NULL);
+            struct stat st;
+            if (fpath && lstat(fpath, &st) != 0 && errno == ENOENT) {
+                char *ipath = atx_path_join(info, de->d_name, NULL);
+                if (ipath) (void)unlink(ipath);
+                g_free(ipath);
+            }
+            g_free(fpath);
+            g_free(base);
+        }
+        closedir(d);
+    }
+    g_free(files);
+    g_free(info);
+    g_free(root);
+    ui_reload(ui);
+    if (failures > 0) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX",
+                        first_err[0] ? first_err : "Could not empty Trash");
+    } else if (done > 0) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "Emptied %zu item%s from Trash", done,
+                 done == 1 ? "" : "s");
+        ui_set_status(ui, NULL, msg);
+    }
+}
+
 static int ui_choose_conflict(AtxUi *ui, bool move, const AtxPreflight *pf,
                               size_t nsrcs, const char *dst) {
     GtkWidget *d = gtk_dialog_new_with_buttons(
@@ -3139,6 +3292,7 @@ typedef struct {
     size_t nsrcs;
     char *dst;
     bool cut;
+    bool clear_clip;
     bool recursive;
     bool follow;
 } UiPasteJob;
@@ -3149,6 +3303,7 @@ typedef struct {
     size_t nsrcs;
     char *dst;
     bool cut;
+    bool clear_clip;
     AtxPreflight pf;
     bool ok;
     AtxError err;
@@ -3183,6 +3338,7 @@ static void ui_paste_preflight_thread(GTask *task, gpointer source,
     r->dst = job->dst;
     job->dst = NULL;
     r->cut = job->cut;
+    r->clear_clip = job->clear_clip;
     atx_error_clear(&r->err);
     AtxPreflightRequest req;
     memset(&req, 0, sizeof req);
@@ -3212,13 +3368,19 @@ static void ui_paste_preflight_thread(GTask *task, gpointer source,
 }
 
 static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
-                             bool cut, AtxConflictPolicy policy) {
-    atx_ui_debug("paste execute: %s %zu item%s -> %s policy=%d",
+                             bool cut, AtxConflictPolicy policy,
+                             const char *dst, bool clear_clip) {
+    if (!dst) {
+        g_strfreev(internal);
+        return;
+    }
+    atx_ui_debug("file op execute: %s %zu item%s -> %s policy=%d",
                  cut ? "move" : "copy", internal_n, internal_n == 1 ? "" : "s",
-                 ui->nav.current ? ui->nav.current : "(null)", (int)policy);
+                 dst, (int)policy);
     char first_err[512] = "";
     int failures = 0;
     bool any_ok = false;
+    size_t done = 0;
     for (size_t i = 0; i < internal_n; i++) {
         if (!g_file_test(internal[i], G_FILE_TEST_EXISTS)) continue;
         AtxError err;
@@ -3230,7 +3392,7 @@ static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
             mo.conflict = policy;
             mo.durable = ui->cfg.durable_copies;
             mo.follow_symlinks = ui->cfg.follow_symlinks;
-            r = atx_op_move(internal[i], ui->nav.current, &mo, NULL, &err);
+            r = atx_op_move(internal[i], dst, &mo, NULL, &err);
         } else {
             AtxCopyOptions co;
             atx_copy_options_init(&co);
@@ -3238,7 +3400,7 @@ static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
             co.conflict = policy;
             co.durable = ui->cfg.durable_copies;
             co.follow_symlinks = ui->cfg.follow_symlinks;
-            r = atx_op_copy(internal[i], ui->nav.current, &co, NULL, &err);
+            r = atx_op_copy(internal[i], dst, &co, NULL, &err);
         }
         if (r != 0) {
             failures++;
@@ -3248,12 +3410,13 @@ static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
                                         : atx_error_code_name(err.code));
         } else {
             any_ok = true;
+            done++;
             if (cut) {
                 AtxError derr;
                 atx_error_clear(&derr);
                 const char *bn = strrchr(internal[i], '/');
                 bn = bn ? bn + 1 : internal[i];
-                char *dest = atx_path_join(ui->nav.current, bn, &derr);
+                char *dest = atx_path_join(dst, bn, &derr);
                 if (dest) {
                     atx_error_clear(&derr);
                     (void)atx_desc_rename(&ui->desc, &ui->dirs, internal[i],
@@ -3263,11 +3426,18 @@ static void ui_paste_execute(AtxUi *ui, char **internal, size_t internal_n,
             }
         }
     }
-    if (any_ok && cut) ui_clear_clipboard(ui);
+    if (clear_clip && any_ok && cut) ui_clear_clipboard(ui);
     g_strfreev(internal);
-    atx_ui_debug("paste finished: failures=%d", failures);
+    atx_ui_debug("file op finished: failures=%d", failures);
     ui_reload(ui);
-    if (failures > 0) ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+    if (failures > 0) {
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+    } else if (done > 0) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "%s %zu item%s",
+                 cut ? "Moved" : "Copied", done, done == 1 ? "" : "s");
+        ui_set_status(ui, NULL, msg);
+    }
 }
 
 static void ui_paste_preflight_done(GObject *source, GAsyncResult *res,
@@ -3309,8 +3479,42 @@ static void ui_paste_preflight_done(GObject *source, GAsyncResult *res,
     r->srcs = NULL;
     size_t n = r->nsrcs;
     bool cut = r->cut;
+    bool clear_clip = r->clear_clip;
+    char *dst = r->dst;
+    r->dst = NULL;
     ui_paste_check_free(r);
-    ui_paste_execute(ui, srcs, n, cut, policy);
+    ui_paste_execute(ui, srcs, n, cut, policy, dst, clear_clip);
+    g_free(dst);
+}
+
+/* Start an async preflight + copy/move into dest. Takes ownership of srcs and
+ * frees them when the operation cannot start. Returns true when queued. */
+static bool ui_start_operation(AtxUi *ui, char **srcs, size_t n,
+                               const char *dest, bool cut, bool clear_clip) {
+    if (!ui || !dest || !dest[0] || n == 0 || !srcs) {
+        g_strfreev(srcs);
+        return false;
+    }
+    if (ui->paste_busy) {
+        ui_set_status(ui, NULL, "Another file operation is still running");
+        g_strfreev(srcs);
+        return false;
+    }
+    ui->paste_busy = true;
+    UiPasteJob *job = g_new0(UiPasteJob, 1);
+    job->gen = ++ui->paste_gen;
+    job->srcs = srcs;
+    job->nsrcs = n;
+    job->dst = g_strdup(dest);
+    job->cut = cut;
+    job->clear_clip = clear_clip;
+    job->recursive = true;
+    job->follow = ui->cfg.follow_symlinks;
+    GTask *task = g_task_new(NULL, NULL, ui_paste_preflight_done, ui);
+    g_task_set_task_data(task, job, ui_paste_job_free);
+    g_task_run_in_thread(task, ui_paste_preflight_thread);
+    g_object_unref(task);
+    return true;
 }
 
 static void ui_paste(GtkButton *btn, gpointer data) {
@@ -3347,19 +3551,171 @@ static void ui_paste(GtkButton *btn, gpointer data) {
         g_strfreev(internal);
         return;
     }
-    ui->paste_busy = true;
-    UiPasteJob *job = g_new0(UiPasteJob, 1);
-    job->gen = ++ui->paste_gen;
-    job->srcs = internal;
-    job->nsrcs = internal_n;
-    job->dst = g_strdup(ui->nav.current);
-    job->cut = cut;
-    job->recursive = true;
-    job->follow = ui->cfg.follow_symlinks;
-    GTask *task = g_task_new(NULL, NULL, ui_paste_preflight_done, ui);
-    g_task_set_task_data(task, job, ui_paste_job_free);
-    g_task_run_in_thread(task, ui_paste_preflight_thread);
-    g_object_unref(task);
+    ui_start_operation(ui, internal, internal_n, ui->nav.current, cut, true);
+}
+
+static char **ui_parse_drop_data(GtkSelectionData *sel, size_t *count_out) {
+    if (count_out) *count_out = 0;
+    GdkAtom target = gtk_selection_data_get_target(sel);
+    bool uri_list = target == gdk_atom_intern_static_string("text/uri-list");
+    const guchar *raw = gtk_selection_data_get_data(sel);
+    int len = gtk_selection_data_get_length(sel);
+    GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+    if (raw && len > 0) {
+        char *text = g_strndup((const char *)raw, (gsize)len);
+        char **lines = g_strsplit_set(text, "\r\n", -1);
+        for (size_t i = 0; lines[i]; i++) {
+            char *line = lines[i];
+            while (*line == ' ' || *line == '\t') line++;
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == ' ' || line[ll - 1] == '\t'))
+                line[--ll] = '\0';
+            if (!line[0] || line[0] == '#') continue;
+            char *path = NULL;
+            if (g_str_has_prefix(line, "file://")) {
+                path = g_filename_from_uri(line, NULL, NULL);
+            } else if (line[0] == '/') {
+                path = g_strdup(line);
+            } else if (!uri_list && strstr(line, "://")) {
+                path = NULL;
+            }
+            if (path && path[0] == '/')
+                g_ptr_array_add(paths, path);
+            else
+                g_free(path);
+        }
+        g_strfreev(lines);
+        g_free(text);
+    }
+    if (count_out) *count_out = paths->len;
+    g_ptr_array_add(paths, NULL);
+    return (char **)g_ptr_array_free(paths, FALSE);
+}
+
+static bool ui_drop_parent_is(const char *path, const char *dir) {
+    char *parent = g_path_get_dirname(path);
+    bool same = parent && strcmp(parent, dir) == 0;
+    g_free(parent);
+    return same;
+}
+
+static bool ui_drop_is_inside(const char *dir, const char *path) {
+    size_t dl = strlen(dir);
+    if (dl == 0) return false;
+    if (strcmp(dir, path) == 0) return true;
+    if (dl == 1 && dir[0] == '/') return path[0] == '/';
+    return strncmp(dir, path, dl) == 0 && path[dl] == '/';
+}
+
+/* Copy or move local paths dropped onto dest (copy=true copies, false moves).
+ * Invalid sources and no-op moves already inside dest are skipped safely. */
+static bool ui_drop_paths(AtxUi *ui, char **srcs, const char *dest, bool copy) {
+    if (!ui || ui->destroying || !dest || !dest[0] || !srcs) return false;
+    atx_ui_debug("drop paths dest=%s copy=%d first=%s", dest, copy ? 1 : 0,
+                 srcs[0] ? srcs[0] : "(null)");
+    AtxError err;
+    atx_error_clear(&err);
+    char *dnorm = atx_path_normalize(dest, &err);
+    if (!dnorm) {
+        ui_show_error(ui, &err);
+        return false;
+    }
+    /* Dropping onto the sidebar Trash goes through the freedesktop trash so
+     * the item gets a .trashinfo record and can be restored. The Trash folder
+     * may not exist yet on a fresh profile, so skip the directory check. */
+    char *trash_root = ui_trash_root(ui);
+    bool into_trash = trash_root && strcmp(dnorm, trash_root) == 0;
+    g_free(trash_root);
+    if (!into_trash) {
+        struct stat dst_st;
+        if (stat(dnorm, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode)) {
+            ui_set_status(ui, NULL, "Drop target is not a folder");
+            g_free(dnorm);
+            return false;
+        }
+    }
+    GPtrArray *valid = g_ptr_array_new_with_free_func(g_free);
+    for (size_t i = 0; srcs[i]; i++) {
+        if (!srcs[i] || srcs[i][0] != '/') continue;
+        AtxError nerr;
+        atx_error_clear(&nerr);
+        char *norm = atx_path_normalize(srcs[i], &nerr);
+        if (!norm) continue;
+        struct stat st;
+        if (lstat(norm, &st) != 0) {
+            g_free(norm);
+            continue;
+        }
+        if (strcmp(norm, dnorm) == 0) {
+            g_free(norm);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode) && ui_drop_is_inside(norm, dnorm)) {
+            /* Never copy/move a folder into itself or a subfolder. */
+            g_free(norm);
+            continue;
+        }
+        if (!copy && ui_drop_parent_is(norm, dnorm)) {
+            /* Already in this folder: moving is a no-op. */
+            g_free(norm);
+            continue;
+        }
+        g_ptr_array_add(valid, norm);
+    }
+    size_t n = valid->len;
+    if (n == 0) {
+        g_ptr_array_free(valid, TRUE);
+        ui_set_status(ui, NULL, copy ? "Nothing to copy here" : "Nothing to move here");
+        g_free(dnorm);
+        return false;
+    }
+    if (into_trash) {
+        AtxDeleteOptions topts;
+        atx_delete_options_init(&topts);
+        topts.recursive = true;
+        topts.permanent = false;
+        char first_err[512] = "";
+        int failures = 0;
+        size_t done = 0;
+        for (size_t i = 0; i < n; i++) {
+            const char *src = g_ptr_array_index(valid, i);
+            AtxError terr;
+            atx_error_clear(&terr);
+            if (atx_op_delete(src, &topts, NULL, &ui->dirs, &terr) != 0) {
+                failures++;
+                if (!first_err[0])
+                    snprintf(first_err, sizeof first_err, "%s",
+                             terr.message[0] ? terr.message
+                                             : atx_error_code_name(terr.code));
+            } else {
+                done++;
+            }
+        }
+        g_ptr_array_free(valid, TRUE);
+        g_free(dnorm);
+        ui_reload(ui);
+        if (failures > 0)
+            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", first_err);
+        else if (done > 0) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "Moved %zu item%s to Trash", done,
+                     done == 1 ? "" : "s");
+            ui_set_status(ui, NULL, msg);
+        }
+        return true;
+    }
+    g_ptr_array_add(valid, NULL);
+    char **owned = (char **)g_ptr_array_free(valid, FALSE);
+    bool started = ui_start_operation(ui, owned, n, dnorm, !copy, false);
+    g_free(dnorm);
+    return started;
+}
+
+static void ui_on_paths_dropped(AtxFileView *view, char **srcs,
+                                const char *dest, gboolean copy,
+                                gpointer data) {
+    (void)view;
+    ui_drop_paths(data, srcs, dest, copy != FALSE);
 }
 
 /* ---------------- context menu ---------------- */
@@ -4864,12 +5220,24 @@ static GPtrArray *ui_sidebar_catalog(AtxUi *ui) {
     return items;
 }
 
+static char ui_side_mime_sidebar[] = "application/x-atex-sidebar";
 static char ui_side_mime_path[] = "application/x-atex-path";
+static char ui_side_mime_uri[] = "text/uri-list";
 static char ui_side_mime_text[] = "text/plain;charset=utf-8";
+static char ui_side_mime_plain[] = "text/plain";
 static GtkTargetEntry ui_side_targets[] = {
-    {ui_side_mime_path, 0, 0},
-    {ui_side_mime_text, 0, 1},
+    {ui_side_mime_sidebar, 0, 0},
 };
+static GtkTargetEntry ui_side_drop_targets[] = {
+    {ui_side_mime_sidebar, 0, 0},
+    {ui_side_mime_path, 0, 1},
+    {ui_side_mime_uri, 0, 2},
+    {ui_side_mime_text, 0, 3},
+    {ui_side_mime_plain, 0, 4},
+};
+static GdkAtom ui_side_atom(void) {
+    return gdk_atom_intern_static_string("application/x-atex-sidebar");
+}
 
 static void ui_sidebar_drag_data_get(GtkWidget *widget, GdkDragContext *ctx,
                                      GtkSelectionData *sel, guint info,
@@ -5184,10 +5552,44 @@ static bool ui_sidebar_apply_drop(AtxUi *ui, const char *path,
     return true;
 }
 
+/* A sidebar row accepts file drops when it is an existing folder, or the
+ * Trash row (whose backing folder may not exist until the first delete). */
+static const char *ui_sidebar_drop_dir(GtkWidget *row) {
+    if (!row) return NULL;
+    const char *path = g_object_get_data(G_OBJECT(row), "atx-path");
+    if (!path || !path[0]) return NULL;
+    int kind = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "atx-kind"));
+    if (kind == ATX_PLACE_TRASH || ui_path_is_dir(path)) return path;
+    return NULL;
+}
+
+static bool ui_ctrl_down(void) {
+    GdkKeymap *km = gdk_keymap_get_for_display(gdk_display_get_default());
+    if (km && (gdk_keymap_get_modifier_state(km) & GDK_CONTROL_MASK) != 0)
+        return true;
+    GdkModifierType st = 0;
+    return gtk_get_current_event_state(&st) && (st & GDK_CONTROL_MASK) != 0;
+}
+
+static bool ui_sidebar_drop_copy(GdkAtom target) {
+    if (target == gdk_atom_intern_static_string("application/x-atex-path"))
+        return ui_ctrl_down();
+    return true;
+}
+
 static gboolean ui_sidebar_drag_motion(GtkWidget *widget, GdkDragContext *ctx,
                                        gint x, gint y, guint time,
                                        gpointer data) {
     AtxUi *ui = data;
+    GdkAtom target = gtk_drag_dest_find_target(widget, ctx, NULL);
+    atx_ui_debug("sidebar drag motion x=%d y=%d target=%s", x, y,
+                 target == GDK_NONE ? "(none)" : gdk_atom_name(target));
+    if (target == GDK_NONE) {
+        ui_sidebar_clear_drop_marks(ui);
+        gdk_drag_status(ctx, 0, time);
+        return FALSE;
+    }
+    bool reorder = target == ui_side_atom();
     int sx, sy;
     gtk_widget_translate_coordinates(widget, ui->sidebar, x, y, &sx, &sy);
     int cat, mode;
@@ -5195,6 +5597,20 @@ static gboolean ui_sidebar_drag_motion(GtkWidget *widget, GdkDragContext *ctx,
     GtkWidget *row = NULL;
     ui_sidebar_drop_compute(ui, sy, &cat, &idx, &mode, &row);
     ui_sidebar_clear_drop_marks(ui);
+    if (!reorder) {
+        const char *path = ui_sidebar_drop_dir(row);
+        if (!path) {
+            gdk_drag_status(ctx, 0, time);
+            return FALSE;
+        }
+        ui->sb_drop_row = row;
+        ui->sb_drop_mode = 3;
+        GtkStyleContext *sc = gtk_widget_get_style_context(row);
+        gtk_style_context_add_class(sc, "drop-into");
+        bool copy = ui_sidebar_drop_copy(target);
+        gdk_drag_status(ctx, copy ? GDK_ACTION_COPY : GDK_ACTION_MOVE, time);
+        return TRUE;
+    }
     if (cat >= 0 && row) {
         ui->sb_drop_row = row;
         ui->sb_drop_mode = mode;
@@ -5220,7 +5636,15 @@ static gboolean ui_sidebar_drag_drop(GtkWidget *widget, GdkDragContext *ctx,
                                      gint x, gint y, guint time,
                                      gpointer data) {
     AtxUi *ui = data;
-    (void)widget;
+    GdkAtom target = gtk_drag_dest_find_target(widget, ctx, NULL);
+    if (target == GDK_NONE) {
+        ui_sidebar_clear_drop_marks(ui);
+        gtk_drag_finish(ctx, FALSE, FALSE, time);
+        return FALSE;
+    }
+    bool reorder = target == ui_side_atom();
+    atx_ui_debug("sidebar drag drop target=%s reorder=%d",
+                 gdk_atom_name(target), reorder ? 1 : 0);
     int sx, sy;
     gtk_widget_translate_coordinates(widget, ui->sidebar, x, y, &sx, &sy);
     int cat, mode;
@@ -5228,14 +5652,26 @@ static gboolean ui_sidebar_drag_drop(GtkWidget *widget, GdkDragContext *ctx,
     GtkWidget *row = NULL;
     ui_sidebar_drop_compute(ui, sy, &cat, &idx, &mode, &row);
     ui_sidebar_clear_drop_marks(ui);
+    g_clear_pointer(&ui->sb_pending_dest, g_free);
+    ui->sb_pending_internal = false;
+    if (!reorder) {
+        const char *path = ui_sidebar_drop_dir(row);
+        if (!path) {
+            gtk_drag_finish(ctx, FALSE, FALSE, time);
+            return FALSE;
+        }
+        ui->sb_pending_dest = g_strdup(path);
+        ui->sb_pending_copy = ui_sidebar_drop_copy(target);
+        gtk_drag_get_data(widget, ctx, target, time);
+        return TRUE;
+    }
     if (cat < 0 || !row) {
         gtk_drag_finish(ctx, FALSE, FALSE, time);
         return FALSE;
     }
     ui->sb_pending_cat = cat;
     ui->sb_pending_idx = idx;
-    GdkAtom target =
-        gdk_atom_intern_static_string("application/x-atex-path");
+    ui->sb_pending_internal = true;
     gtk_drag_get_data(widget, ctx, target, time);
     return TRUE;
 }
@@ -5249,20 +5685,33 @@ static void ui_sidebar_drag_data_received(GtkWidget *widget,
     (void)y;
     (void)info;
     AtxUi *ui = data;
-    const guchar *raw = gtk_selection_data_get_data(sel);
-    int len = gtk_selection_data_get_length(sel);
     bool ok = false;
-    if (raw && len > 0 && len < PATH_MAX && ui->sb_pending_cat >= 0) {
-        char *path = g_strndup((const char *)raw, (gsize)len);
-        /* Strip a trailing newline from plain-text targets. */
-        size_t pl = strlen(path);
-        while (pl > 0 && (path[pl - 1] == '\n' || path[pl - 1] == '\r'))
-            path[--pl] = '\0';
-        ok = ui_sidebar_apply_drop(ui, path, (size_t)ui->sb_pending_cat,
-                                   ui->sb_pending_idx);
-        g_free(path);
+    if (ui->sb_pending_internal && ui->sb_pending_cat >= 0) {
+        const guchar *raw = gtk_selection_data_get_data(sel);
+        int len = gtk_selection_data_get_length(sel);
+        if (raw && len > 0 && len < PATH_MAX) {
+            char *path = g_strndup((const char *)raw, (gsize)len);
+            /* Strip a trailing newline from plain-text targets. */
+            size_t pl = strlen(path);
+            while (pl > 0 && (path[pl - 1] == '\n' || path[pl - 1] == '\r'))
+                path[--pl] = '\0';
+            ok = ui_sidebar_apply_drop(ui, path, (size_t)ui->sb_pending_cat,
+                                       ui->sb_pending_idx);
+            g_free(path);
+        }
+        ui->sb_pending_internal = false;
+        ui->sb_pending_cat = -1;
+    } else if (ui->sb_pending_dest) {
+        size_t n = 0;
+        char **paths = ui_parse_drop_data(sel, &n);
+        atx_ui_debug("sidebar drop data dest=%s n=%zu first=%s",
+                     ui->sb_pending_dest, n, n ? paths[0] : "(null)");
+        if (n > 0)
+            ok = ui_drop_paths(ui, paths, ui->sb_pending_dest,
+                               ui->sb_pending_copy);
+        g_strfreev(paths);
+        g_clear_pointer(&ui->sb_pending_dest, g_free);
     }
-    ui->sb_pending_cat = -1;
     gtk_drag_finish(ctx, ok, FALSE, time);
 }
 
@@ -5618,8 +6067,8 @@ static void ui_build_sidebar(AtxUi *ui) {
     gtk_widget_add_events(scroll, GDK_BUTTON_PRESS_MASK);
     g_signal_connect(scroll, "button-press-event",
                      G_CALLBACK(ui_sidebar_context), ui);
-    gtk_drag_dest_set(scroll, 0, ui_side_targets,
-                      G_N_ELEMENTS(ui_side_targets),
+    gtk_drag_dest_set(scroll, 0, ui_side_drop_targets,
+                      G_N_ELEMENTS(ui_side_drop_targets),
                       GDK_ACTION_MOVE | GDK_ACTION_COPY);
     g_signal_connect(scroll, "drag-motion",
                      G_CALLBACK(ui_sidebar_drag_motion), ui);
@@ -7229,6 +7678,14 @@ static void ui_build_window(AtxUi *ui) {
     gtk_box_pack_start(GTK_BOX(cmd), ui->paste_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cmd), ui->rename_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cmd), ui->delete_btn, FALSE, FALSE, 0);
+    ui->empty_trash_btn = ui_icon_button(
+        "edit-clear-all-symbolic", "Empty Trash",
+        "Permanently delete everything in Trash");
+    gtk_widget_set_no_show_all(ui->empty_trash_btn, TRUE);
+    gtk_widget_set_visible(ui->empty_trash_btn, FALSE);
+    g_signal_connect(ui->empty_trash_btn, "clicked",
+                     G_CALLBACK(ui_empty_trash_clicked), ui);
+    gtk_box_pack_start(GTK_BOX(cmd), ui->empty_trash_btn, FALSE, FALSE, 0);
 
     GtkWidget *extract_menu = gtk_menu_new();
     static const char *const extract_labels[3] = {
@@ -7431,6 +7888,8 @@ static void ui_build_window(AtxUi *ui) {
     g_signal_connect(ui->view, "context-menu", G_CALLBACK(ui_on_context_menu), ui);
     g_signal_connect(ui->view, "rename-committed",
                      G_CALLBACK(ui_on_rename_committed), ui);
+    g_signal_connect(ui->view, "paths-dropped",
+                     G_CALLBACK(ui_on_paths_dropped), ui);
     gtk_paned_pack2(GTK_PANED(paned), ui->view, TRUE, FALSE);
     gtk_paned_set_position(GTK_PANED(paned), 214);
     ui->paned = paned;
@@ -7602,6 +8061,7 @@ static void ui_cleanup(AtxUi *ui) {
     g_clear_pointer(&ui->preview_path, g_free);
     g_clear_pointer(&ui->preview_error, g_free);
     g_clear_object(&ui->preview_hand_cursor);
+    g_clear_pointer(&ui->sb_pending_dest, g_free);
     g_clear_pointer(&ui->ctx_target, g_free);
     g_clear_pointer(&ui->pending_select_path, g_free);
     g_clear_pointer(&ui->search_query, g_free);

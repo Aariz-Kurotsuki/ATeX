@@ -24,9 +24,9 @@ From top to bottom:
    below; individual tabs stay solid.
 2. **Navigation row** — Back, Forward, Up and Refresh icon buttons, the rounded
    breadcrumb address bar, and the search entry.
-3. **Command bar** — New, Cut, Copy, Paste, Rename, Delete, Extract, Sort,
-   View, Filter, a Hidden toggle, the Terminal toggle, More, and the Details
-   button.
+3. **Command bar** — New, Cut, Copy, Paste, Rename, Delete, Empty Trash when
+   inside Trash, Extract, Sort, View, Filter, a Hidden toggle, the Terminal
+   toggle, More, and the Details button.
 4. **Content area** — the sidebar on the left, the virtualised Cairo file view
    in the middle, and an optional preview panel on the right.
 5. **Embedded terminal panel** (optional) — slides up below the content area.
@@ -66,6 +66,7 @@ The command bar buttons and menus:
 | Cut / Copy / Paste | File clipboard operations (`Ctrl+X`, `Ctrl+C`, `Ctrl+V`). |
 | Rename | Inline rename of the selected item (`F2`). |
 | Delete | Move to Trash (`Delete`); permanent delete is in the item menu (`Shift+Delete`). |
+| Empty Trash | Shown only while viewing Trash: permanently deletes everything under `Trash/files` and removes the matching `Trash/info/*.trashinfo` records after confirmation (default No). |
 | Extract | Enabled when a supported archive is selected: Extract Here, `Extract to "<stem>/"`, Extract to… |
 | Sort | Name, Date modified, Type, Size. Choosing a new key sorts ascending; clicking the active key toggles descending. |
 | View | Details, List, Grid. |
@@ -128,8 +129,17 @@ Shared behavior:
 - **Selection and activation** — click selects, `Ctrl+click` toggles,
   `Shift+click` extends a range, clicking empty space clears the selection,
   double-click or `Enter` activates, and `Shift+arrow` extends the selection.
-  Right-clicking an item selects it if it was not already selected. Directories
-  can be dragged into the sidebar or onto other drop targets.
+  Right-clicking an item selects it if it was not already selected.
+- **Drag and drop** — drag any selection onto a folder tile/row, a folder
+  favorite in Quick access, empty space in the file view (the current folder),
+  or a sidebar folder (including Trash) to copy or move it there. Drops inside
+  ATEX move by default; hold `Ctrl` while dropping to copy. Drags from other
+  applications (`text/uri-list` or plain-text paths) copy by default. Dropping
+  onto Trash uses the freedesktop trash so the item gets a `.trashinfo`
+  record; dropping onto another application offers `text/uri-list` and plain
+  paths. Moving a folder into itself or a subfolder and no-op moves inside the
+  destination are skipped, and the view highlights the active drop target with
+  `Drop to copy here` or `Move here`.
 - **Inline rename** — `F2` edits the selected name in place; `Enter` or moving
   focus away commits and `Esc` cancels. Renames that would collide fail rather
   than overwrite, and an invalid name reports `Invalid file name.`.
@@ -157,7 +167,8 @@ The sidebar is grouped by category:
   show `No external devices`, `No devices` or `No network locations`.
 
 Trash is opened as its `files/` subdirectory when present so the items appear
-directly. Unmounted local partitions with a local filesystem are discovered
+directly; while viewing it the command bar shows an **Empty Trash** button that
+permanently removes every trashed item and its metadata after confirmation. Unmounted local partitions with a local filesystem are discovered
 from udev metadata without polling and listed in place. They show the tooltip
 `Unmounted <dev> (<fstype>) — click to mount`; clicking (or choosing
 `Mount <device>` from their context menu) mounts them through
@@ -168,8 +179,10 @@ Sidebar interactions:
 
 - The active row follows the folder currently shown.
 - Rows can be dragged to reorder them. Dropping between rows or onto a category
-  header moves the entry into that category; dropping a folder dragged from the
-  file list adds it as a sidebar entry.
+  header moves the entry into that category. Dropping files or folders dragged
+  from the file view (or from another application) onto a sidebar folder row
+  copies or moves them into that folder; dropping onto the Trash row moves them
+  to Trash.
 - Context menu for a normal entry: Open, Copy Path, Pin/Unpin from Quick
   access (home subfolders), Open as Administrator (folders other than Trash),
   Add/Remove Favorites, Add/Edit Description…, Remove Description, Remove from
@@ -349,6 +362,18 @@ and Quick access (falling back to symbolic variants, then to Cairo glyphs).
   Merge. Without preflight data it shows
   `The destination already contains an item with this name.` The chosen policy
   maps to `fail`, `skip`, `replace`, `keep-both` and `merge` in the core.
+- **Drag and drop** — drops reuse the same asynchronous preflight, conflict
+  dialog and status messages as Paste. External drops always copy; internal
+  drops move unless `Ctrl` is held. The drop target is the folder under the
+  pointer (folder tile/row, folder favorite, sidebar folder) or the current
+  folder for empty space; Trash drops use the trash operation instead of a raw
+  move.
+- **Empty Trash** — the command bar button appears only inside Trash. It counts
+  `Trash/files`, asks `Permanently delete N item(s) from Trash? This cannot be
+  undone.` when `confirm_delete=true` (dialog `Empty Trash`, default No),
+  deletes each entry permanently, removes the matching
+  `Trash/info/<name>.trashinfo` files (plus orphaned metadata), reloads, and
+  reports `Emptied N item(s) from Trash` or the first error.
 - **Delete** — with `confirm_delete=true`, moving to Trash asks
   `Move N item(s) to Trash?` (dialog `Move to Trash`, default Yes) and
   permanent deletion asks `Permanently delete N item(s)? This cannot be

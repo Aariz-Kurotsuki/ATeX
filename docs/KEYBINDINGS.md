@@ -72,7 +72,7 @@ Menu buttons (New, Extract and similar) expand their submenus on hover after a
 | `Shift+click` | Select a range from the anchor. |
 | Click empty space | Clear the selection (empty-space context menu on right-click). |
 | Mouse wheel | Scroll three rows. |
-| Drag | Drag directories to the sidebar or another drop target; drop onto a sidebar category header/section or between rows to place them. |
+| Drag | Drag selected items onto a folder tile/row, folder favorite, empty space (current folder) or a sidebar folder: moves by default, copies with `Ctrl` held; drags from other apps copy. Dropping onto the Trash sidebar row moves items to Trash. |
 | Click column header | Sort by that column in Details view. |
 
 Clicking a column header for the active sort key toggles ascending/descending;
@@ -83,7 +83,7 @@ clicking a different key sorts ascending.
 | Key / mouse | Action |
 | --- | --- |
 | Click / `Enter` | Open the place. An unmounted partition mounts on click. |
-| Drag row | Reorder entries, or drop on another category header/section to move it there. |
+| Drag row | Reorder entries, or drop on another category header/section to move it there. Dropping file paths (from ATEX or another app) onto a folder row copies/moves them into that folder; onto Trash moves them to Trash. |
 | Right-click | Open the sidebar context menu (Open, Copy Path, Pin/Unpin from Quick access, Open as Administrator, Add/Remove Favorites, description actions, Remove from Sidebar). |
 
 ## Quick access / Home

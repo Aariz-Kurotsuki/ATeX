@@ -91,11 +91,22 @@ struct _AtxFileView {
     gint64 hover_last; /* monotonic time of last animation step */
     guint hover_timer; /* 0 when idle */
 
-    /* Drag source state: start dragging a folder after a small threshold. */
+    /* Drag source state: start dragging selected items after a threshold. */
     bool press_valid;
     bool dragging;
     double press_x, press_y;
-    char *drag_path;
+    char **drag_paths;
+    size_t drag_count;
+
+    /* Drop target state while a drag hovers over the view. */
+    bool drop_active;
+    bool drop_copy;
+    char *drop_dest;
+    long drop_idx;           /* visible folder index; -1 = current folder */
+    int drop_extra_section;  /* -1 none, 0 favorites, 1 recent */
+    long drop_extra_idx;
+    char *drop_pending_dest; /* destination captured at drag-drop */
+    bool drop_pending_copy;
 
     /* Async loading / empty-state message and short content fade-in. */
     bool loading;
@@ -116,6 +127,7 @@ enum {
     SIG_RENAME_COMMITTED,
     SIG_PIN_CLICKED,
     SIG_EXTRA_CONTEXT_MENU,
+    SIG_PATHS_DROPPED,
     N_SIGNALS
 };
 static guint signals[N_SIGNALS];
@@ -158,10 +170,19 @@ static void view_update_header(AtxFileView *v);
 static void view_sync_loading_timer(AtxFileView *v);
 
 static char view_mime_path[] = "application/x-atex-path";
+static char view_mime_uri[] = "text/uri-list";
 static char view_mime_text[] = "text/plain;charset=utf-8";
+static char view_mime_plain[] = "text/plain";
 static GtkTargetEntry view_drag_targets[] = {
     {view_mime_path, 0, 0},
-    {view_mime_text, 0, 1},
+    {view_mime_uri, 0, 1},
+    {view_mime_text, 0, 2},
+};
+static GtkTargetEntry view_drop_targets[] = {
+    {view_mime_path, 0, 0},
+    {view_mime_uri, 0, 1},
+    {view_mime_text, 0, 2},
+    {view_mime_plain, 0, 3},
 };
 
 static char *safe_utf8(const char *s) {
@@ -909,6 +930,95 @@ static void draw_text(AtxFileView *v, cairo_t *cr, const char *text, double x,
     pango_cairo_show_layout(cr, v->layout);
 }
 
+/* Draw the drop target highlight: the folder under the pointer, a favorite
+ * folder row, or the whole visible current folder when over empty space. */
+static void view_draw_drop_highlight(AtxFileView *v, cairo_t *cr, int width,
+                                     int height, const GdkRGBA *accent) {
+    if (!v->drop_active || !v->drop_dest) return;
+    GdkRGBA fill = *accent;
+    fill.alpha = 0.16;
+    GdkRGBA rim = *accent;
+    rim.alpha = 0.88;
+    if (v->drop_idx >= 0 && (size_t)v->drop_idx < v->nvis) {
+        long idx = v->drop_idx;
+        int x = 0, y = 0, w = width, h = 0;
+        int ix = 4, iy = 2;
+        if (view_is_quick_tiles(v)) {
+            int cols = qa_cols(v, width);
+            int tw = qa_tile_w(v, width);
+            int th = qa_tile_h(v);
+            int row = (int)(idx / cols);
+            int col = (int)(idx % cols);
+            x = col * tw;
+            y = qa_header_h(v) + row * th;
+            w = tw;
+            h = th;
+            ix = 4;
+            iy = 3;
+        } else if (v->mode == ATX_VIEW_GRID) {
+            int cols = view_cols(v, width);
+            int cw = view_cell_w(v);
+            int ch = view_cell_h(v);
+            int row = (int)(idx / cols);
+            int col = (int)(idx % cols);
+            x = col * cw;
+            y = row * ch;
+            w = cw;
+            h = ch;
+            ix = 8;
+            iy = 6;
+        } else {
+            int row_h = view_row_height(v);
+            x = 4;
+            y = (int)idx * row_h + 2;
+            w = width - 8;
+            h = row_h - 4;
+            ix = 0;
+            iy = 0;
+        }
+        rounded_rect(cr, x + ix, y + iy, w - 2 * ix, h - 2 * iy, 9.0);
+        set_source_rgba(cr, &fill);
+        cairo_fill_preserve(cr);
+        set_source_rgba(cr, &rim);
+        cairo_set_line_width(cr, 2.0);
+        cairo_stroke(cr);
+        return;
+    }
+    if (v->drop_extra_section >= 0 && v->drop_extra_idx >= 0) {
+        QaGeom g;
+        qa_geometry(v, width, &g);
+        int row_h = qa_extra_row_h(v);
+        int body = v->drop_extra_section == 0 ? g.fav_body : g.recent_body;
+        int y = body + (int)v->drop_extra_idx * row_h;
+        rounded_rect(cr, 8, y + 2, width - 16, row_h - 4, 7.0);
+        set_source_rgba(cr, &fill);
+        cairo_fill_preserve(cr);
+        set_source_rgba(cr, &rim);
+        cairo_set_line_width(cr, 2.0);
+        cairo_stroke(cr);
+        return;
+    }
+    /* Current folder: outline the visible viewport and show a short hint. */
+    double scroll_y = 0.0, page = height;
+    if (v->scrolled) {
+        GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
+            GTK_SCROLLED_WINDOW(v->scrolled));
+        if (adj) {
+            scroll_y = gtk_adjustment_get_value(adj);
+            double ps = gtk_adjustment_get_page_size(adj);
+            if (ps > 60 && ps <= height) page = ps;
+        }
+    }
+    rounded_rect(cr, 4, scroll_y + 4, width - 8, page - 8, 10.0);
+    set_source_rgba(cr, &fill);
+    cairo_fill_preserve(cr);
+    set_source_rgba(cr, &rim);
+    cairo_set_line_width(cr, 1.6);
+    cairo_stroke(cr);
+    const char *msg = v->drop_copy ? "Drop to copy here" : "Drop to move here";
+    draw_text(v, cr, msg, 28, scroll_y + 16, width - 56, &rim, true);
+}
+
 static double view_ease_out(double t) {
     if (t <= 0.0) return 0.0;
     if (t >= 1.0) return 1.0;
@@ -1455,6 +1565,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
             set_source_rgba(cr, &veil);
             cairo_paint(cr);
         }
+        view_draw_drop_highlight(v, cr, width, height, &sel_bg);
         return TRUE;
     }
 
@@ -1520,6 +1631,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
             set_source_rgba(cr, &veil);
             cairo_paint(cr);
         }
+        view_draw_drop_highlight(v, cr, width, height, &sel_bg);
         return TRUE;
     }
 
@@ -1589,7 +1701,7 @@ static gboolean view_draw_canvas(GtkWidget *widget, cairo_t *cr,
         set_source_rgba(cr, &veil);
         cairo_paint(cr);
     }
-    (void)height;
+    view_draw_drop_highlight(v, cr, width, height, &sel_bg);
     return TRUE;
 }
 
@@ -1622,6 +1734,25 @@ static long view_hit_test(AtxFileView *v, double x, double y, int width) {
     return idx;
 }
 
+static void view_clear_drag_paths(AtxFileView *v) {
+    if (!v) return;
+    for (size_t i = 0; i < v->drag_count; i++) g_free(v->drag_paths[i]);
+    g_free(v->drag_paths);
+    v->drag_paths = NULL;
+    v->drag_count = 0;
+}
+
+static void view_clear_drop(AtxFileView *v, bool redraw) {
+    if (!v) return;
+    v->drop_active = false;
+    v->drop_copy = false;
+    g_clear_pointer(&v->drop_dest, g_free);
+    v->drop_idx = -1;
+    v->drop_extra_section = -1;
+    v->drop_extra_idx = -1;
+    if (redraw && v->canvas) gtk_widget_queue_draw(v->canvas);
+}
+
 static void view_drag_data_get(GtkWidget *widget, GdkDragContext *ctx,
                                GtkSelectionData *sel, guint info, guint time,
                                gpointer data) {
@@ -1630,10 +1761,30 @@ static void view_drag_data_get(GtkWidget *widget, GdkDragContext *ctx,
     (void)info;
     (void)time;
     AtxFileView *v = data;
-    if (!v->drag_path) return;
-    gtk_selection_data_set(sel, gtk_selection_data_get_target(sel), 8,
-                           (const guchar *)v->drag_path,
-                           (int)strlen(v->drag_path));
+    if (!v->drag_paths || v->drag_count == 0) return;
+    GdkAtom target = gtk_selection_data_get_target(sel);
+    if (target == gdk_atom_intern_static_string("text/uri-list")) {
+        GString *uris = g_string_new(NULL);
+        for (size_t i = 0; i < v->drag_count; i++) {
+            char *uri = g_filename_to_uri(v->drag_paths[i], NULL, NULL);
+            if (!uri) continue;
+            g_string_append(uris, uri);
+            g_string_append(uris, "\r\n");
+            g_free(uri);
+        }
+        gtk_selection_data_set(sel, target, 8, (const guchar *)uris->str,
+                               (int)uris->len);
+        g_string_free(uris, TRUE);
+        return;
+    }
+    GString *paths = g_string_new(NULL);
+    for (size_t i = 0; i < v->drag_count; i++) {
+        if (i > 0) g_string_append_c(paths, '\n');
+        g_string_append(paths, v->drag_paths[i]);
+    }
+    gtk_selection_data_set(sel, target, 8, (const guchar *)paths->str,
+                           (int)paths->len);
+    g_string_free(paths, TRUE);
 }
 
 static void view_drag_end(GtkWidget *widget, GdkDragContext *ctx,
@@ -1643,7 +1794,7 @@ static void view_drag_end(GtkWidget *widget, GdkDragContext *ctx,
     AtxFileView *v = data;
     v->dragging = false;
     v->press_valid = false;
-    g_clear_pointer(&v->drag_path, g_free);
+    view_clear_drag_paths(v);
 }
 
 static gboolean view_button_release(GtkWidget *widget, GdkEventButton *ev,
@@ -1652,7 +1803,7 @@ static gboolean view_button_release(GtkWidget *widget, GdkEventButton *ev,
     (void)ev;
     AtxFileView *v = data;
     v->press_valid = false;
-    if (!v->dragging) g_clear_pointer(&v->drag_path, g_free);
+    if (!v->dragging) view_clear_drag_paths(v);
     return FALSE;
 }
 
@@ -1728,8 +1879,8 @@ static gboolean view_motion_notify(GtkWidget *widget, GdkEventMotion *ev,
     }
     long idx = view_hit_test(v, ev->x, ev->y, width);
     if (idx != v->hover_idx) view_hover_move(v, idx);
-    if (v->press_valid && !v->dragging && v->drag_path &&
-        (ev->state & GDK_BUTTON1_MASK)) {
+    if (v->press_valid && !v->dragging && v->drag_paths &&
+        v->drag_count > 0 && (ev->state & GDK_BUTTON1_MASK)) {
         double dx = ev->x - v->press_x;
         double dy = ev->y - v->press_y;
         if (dx * dx + dy * dy >= 64.0) {
@@ -1743,7 +1894,7 @@ static gboolean view_motion_notify(GtkWidget *widget, GdkEventMotion *ev,
             gtk_target_list_unref(targets);
             if (!ctx) {
                 v->dragging = false;
-                g_clear_pointer(&v->drag_path, g_free);
+                view_clear_drag_paths(v);
             }
             return TRUE;
         }
@@ -1782,6 +1933,200 @@ static bool view_pin_hit(AtxFileView *v, size_t vis_idx, double x, double y,
     view_pin_chip_rect(v, cx, cy, tw, th, desc && desc[0], &chip_x, &chip_y);
     return x >= chip_x - 5 && x <= chip_x + VIEW_PIN_CHIP_W + 5 &&
            y >= chip_y - 5 && y <= chip_y + VIEW_PIN_CHIP_H + 5;
+}
+
+/* True when visible entry vis_idx is a folder (or a symlink to one). */
+static bool view_entry_accepts_drop(AtxFileView *v, long vis_idx) {
+    if (!v || vis_idx < 0 || (size_t)vis_idx >= v->nvis) return false;
+    const AtxEntry *e = &v->listing.entries[v->visible[vis_idx]];
+    if (e->kind == ATX_KIND_DIR) return true;
+    if (e->kind == ATX_KIND_SYMLINK && v->listing_path) {
+        char *p = atx_path_join(v->listing_path, e->name, NULL);
+        bool ok = p && g_file_test(p, G_FILE_TEST_IS_DIR);
+        g_free(p);
+        return ok;
+    }
+    return false;
+}
+
+static GdkAtom view_path_atom(void) {
+    return gdk_atom_intern_static_string("application/x-atex-path");
+}
+
+/* Resolve the folder a drop at (x, y) targets: a folder tile/row, a folder
+ * favorite entry, or the current folder for empty space and non-folder rows. */
+static char *view_drop_resolve(AtxFileView *v, double x, double y, int width,
+                               long *out_idx, int *out_sec, long *out_extra) {
+    *out_idx = -1;
+    *out_sec = -1;
+    *out_extra = -1;
+    if (!v || !v->listing_path) return NULL;
+    if (v->quick_access) {
+        QuickExtra qx = view_quick_extra_hit(v, x, y, width);
+        if (qx.kind == QX_FAV || qx.kind == QX_RECENT) {
+            const ViewExtraList *list =
+                qx.kind == QX_FAV ? &v->fav_list : &v->rec_list;
+            if (qx.idx < list->count && list->items[qx.idx].is_dir) {
+                *out_sec = qx.kind == QX_FAV ? 0 : 1;
+                *out_extra = (long)qx.idx;
+                return g_strdup(list->items[qx.idx].path);
+            }
+        }
+    }
+    long idx = view_hit_test(v, x, y, width);
+    if (idx >= 0 && view_entry_accepts_drop(v, idx)) {
+        const AtxEntry *e = &v->listing.entries[v->visible[idx]];
+        *out_idx = idx;
+        return atx_path_join(v->listing_path, e->name, NULL);
+    }
+    return g_strdup(v->listing_path);
+}
+
+static GdkAtom view_target_atom(GtkWidget *widget, GdkDragContext *ctx) {
+    return gtk_drag_dest_find_target(widget, ctx, NULL);
+}
+
+static bool view_ctrl_down(void) {
+    /* Modifier state from the live keymap is reliable during Xdnd drags,
+     * where the synthetic motion events may not carry the modifier mask. */
+    GdkKeymap *km = gdk_keymap_get_for_display(gdk_display_get_default());
+    if (km && (gdk_keymap_get_modifier_state(km) & GDK_CONTROL_MASK) != 0)
+        return true;
+    GdkModifierType state = 0;
+    if (!gtk_get_current_event_state(&state)) return false;
+    return (state & GDK_CONTROL_MASK) != 0;
+}
+
+static gboolean view_drag_motion(GtkWidget *widget, GdkDragContext *ctx,
+                                 gint x, gint y, guint time, gpointer data) {
+    AtxFileView *v = data;
+    GdkAtom target = view_target_atom(widget, ctx);
+    if (target == GDK_NONE) {
+        view_clear_drop(v, true);
+        gdk_drag_status(ctx, 0, time);
+        return FALSE;
+    }
+    int width = gtk_widget_get_allocated_width(widget);
+    long idx = -1, extra = -1;
+    int sec = -1;
+    char *dest = view_drop_resolve(v, x, y, width, &idx, &sec, &extra);
+    if (!dest) {
+        view_clear_drop(v, true);
+        gdk_drag_status(ctx, 0, time);
+        return FALSE;
+    }
+    bool internal = target == view_path_atom();
+    bool copy = internal ? view_ctrl_down() : true;
+    if (v->drop_active && v->drop_dest && strcmp(v->drop_dest, dest) == 0 &&
+        v->drop_idx == idx && v->drop_extra_section == sec &&
+        v->drop_extra_idx == extra && v->drop_copy == copy) {
+        g_free(dest);
+        gdk_drag_status(ctx, copy ? GDK_ACTION_COPY : GDK_ACTION_MOVE, time);
+        return TRUE;
+    }
+    view_clear_drop(v, false);
+    v->drop_active = true;
+    v->drop_dest = dest;
+    v->drop_idx = idx;
+    v->drop_extra_section = sec;
+    v->drop_extra_idx = extra;
+    v->drop_copy = copy;
+    if (v->canvas) gtk_widget_queue_draw(v->canvas);
+    gdk_drag_status(ctx, copy ? GDK_ACTION_COPY : GDK_ACTION_MOVE, time);
+    return TRUE;
+}
+
+static void view_drag_leave(GtkWidget *widget, GdkDragContext *ctx,
+                            guint time, gpointer data) {
+    (void)widget;
+    (void)ctx;
+    (void)time;
+    view_clear_drop(data, true);
+}
+
+static gboolean view_drag_drop(GtkWidget *widget, GdkDragContext *ctx,
+                               gint x, gint y, guint time, gpointer data) {
+    AtxFileView *v = data;
+    GdkAtom target = view_target_atom(widget, ctx);
+    if (target == GDK_NONE) {
+        view_clear_drop(v, true);
+        gtk_drag_finish(ctx, FALSE, FALSE, time);
+        return FALSE;
+    }
+    int width = gtk_widget_get_allocated_width(widget);
+    long idx = -1, extra = -1;
+    int sec = -1;
+    char *dest = view_drop_resolve(v, x, y, width, &idx, &sec, &extra);
+    if (!dest) {
+        view_clear_drop(v, true);
+        gtk_drag_finish(ctx, FALSE, FALSE, time);
+        return FALSE;
+    }
+    bool internal = target == view_path_atom();
+    bool copy = internal ? view_ctrl_down() : true;
+    g_clear_pointer(&v->drop_pending_dest, g_free);
+    v->drop_pending_dest = dest;
+    v->drop_pending_copy = copy;
+    gtk_drag_get_data(widget, ctx, target, time);
+    return TRUE;
+}
+
+static void view_drag_data_received(GtkWidget *widget, GdkDragContext *ctx,
+                                    gint x, gint y, GtkSelectionData *sel,
+                                    guint info, guint time, gpointer data) {
+    (void)widget;
+    (void)x;
+    (void)y;
+    (void)info;
+    AtxFileView *v = data;
+    GdkAtom target = gtk_selection_data_get_target(sel);
+    bool uri_list = target == gdk_atom_intern_static_string("text/uri-list");
+    const guchar *raw = gtk_selection_data_get_data(sel);
+    int len = gtk_selection_data_get_length(sel);
+    GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+    if (raw && len > 0) {
+        char *text = g_strndup((const char *)raw, (gsize)len);
+        char **lines = g_strsplit_set(text, "\r\n", -1);
+        for (size_t i = 0; lines[i]; i++) {
+            char *line = lines[i];
+            while (*line == ' ' || *line == '\t') line++;
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == ' ' || line[ll - 1] == '\t'))
+                line[--ll] = '\0';
+            if (!line[0] || line[0] == '#') continue;
+            char *path = NULL;
+            if (g_str_has_prefix(line, "file://")) {
+                path = g_filename_from_uri(line, NULL, NULL);
+            } else if (line[0] == '/') {
+                path = g_strdup(line);
+            } else if (!uri_list && strstr(line, "://")) {
+                path = NULL;
+            }
+            if (path && path[0] == '/')
+                g_ptr_array_add(paths, path);
+            else
+                g_free(path);
+        }
+        g_strfreev(lines);
+        g_free(text);
+    }
+    bool ok = false;
+    if (paths->len > 0 && v->drop_pending_dest) {
+        size_t n = paths->len;
+        g_ptr_array_add(paths, NULL);
+        char **srcs = (char **)g_ptr_array_free(paths, FALSE);
+        paths = NULL;
+        g_signal_emit(v, signals[SIG_PATHS_DROPPED], 0, srcs,
+                      v->drop_pending_dest,
+                      (gboolean)v->drop_pending_copy);
+        g_strfreev(srcs);
+        ok = true;
+        (void)n;
+    }
+    if (paths) g_ptr_array_free(paths, TRUE);
+    view_clear_drop(v, true);
+    g_clear_pointer(&v->drop_pending_dest, g_free);
+    gtk_drag_finish(ctx, ok, FALSE, time);
 }
 
 static gboolean view_button_press(GtkWidget *widget, GdkEventButton *ev,
@@ -1890,18 +2235,32 @@ static gboolean view_button_press(GtkWidget *widget, GdkEventButton *ev,
             atx_file_view_clear_selection(v);
         }
         v->press_valid = false;
-        g_clear_pointer(&v->drag_path, g_free);
+        view_clear_drag_paths(v);
         if (ev->type == GDK_BUTTON_PRESS && idx >= 0 && v->listing_path) {
             const AtxEntry *e = &v->listing.entries[v->visible[idx]];
-            char *p = atx_path_join(v->listing_path, e->name, NULL);
-            if (p && g_file_test(p, G_FILE_TEST_IS_DIR)) {
+            if (name_is_selected(v, e->name)) {
+                size_t n = 0;
+                char **sel_paths = atx_file_view_get_selected_paths(v, &n);
+                if (n > 0) {
+                    v->drag_paths = sel_paths;
+                    v->drag_count = n;
+                    sel_paths = NULL;
+                }
+                g_strfreev(sel_paths);
+            }
+            if (v->drag_count == 0) {
+                char *p = atx_path_join(v->listing_path, e->name, NULL);
+                if (p) {
+                    v->drag_paths = g_new0(char *, 2);
+                    v->drag_paths[0] = p;
+                    v->drag_count = 1;
+                }
+            }
+            if (v->drag_count > 0) {
                 v->press_valid = true;
                 v->press_x = ev->x;
                 v->press_y = ev->y;
-                v->drag_path = p;
-                p = NULL;
             }
-            g_free(p);
         }
     } else {
         /* Right click: select target if not already selected, then menu. */
@@ -2247,6 +2606,8 @@ void atx_file_view_set_listing(AtxFileView *v, AtxDirListing *listing) {
                      strcmp(v->listing.path, listing->path) == 0;
     view_rename_hide(v);
     view_hover_reset(v);
+    view_clear_drop(v, false);
+    g_clear_pointer(&v->drop_pending_dest, g_free);
     v->extra_hover_section = -1;
     v->extra_hover_idx = -1;
     v->extra_sel_section = -1;
@@ -2596,7 +2957,9 @@ static void atx_file_view_finalize(GObject *obj) {
     g_clear_pointer(&v->icons, g_hash_table_destroy);
     g_clear_object(&v->icon_theme);
     g_clear_pointer(&v->rename_old_path, g_free);
-    g_clear_pointer(&v->drag_path, g_free);
+    view_clear_drag_paths(v);
+    view_clear_drop(v, false);
+    g_clear_pointer(&v->drop_pending_dest, g_free);
     g_clear_pointer(&v->empty_message, g_free);
     view_hover_timer_stop(v);
     view_loading_timer_stop(v);
@@ -2618,6 +2981,9 @@ static void atx_file_view_init(AtxFileView *v) {
     v->extra_sel_idx = -1;
     v->hover_prev_valid = false;
     v->hover_timer = 0;
+    v->drop_idx = -1;
+    v->drop_extra_section = -1;
+    v->drop_extra_idx = -1;
     v->loading = false;
     v->load_timer = 0;
     v->empty_message = NULL;
@@ -2682,6 +3048,15 @@ static void atx_file_view_init(AtxFileView *v) {
     g_signal_connect(v->canvas, "drag-data-get",
                      G_CALLBACK(view_drag_data_get), v);
     g_signal_connect(v->canvas, "drag-end", G_CALLBACK(view_drag_end), v);
+    gtk_drag_dest_set(v->canvas, 0, view_drop_targets,
+                      G_N_ELEMENTS(view_drop_targets),
+                      GDK_ACTION_COPY | GDK_ACTION_MOVE);
+    g_signal_connect(v->canvas, "drag-motion", G_CALLBACK(view_drag_motion),
+                     v);
+    g_signal_connect(v->canvas, "drag-leave", G_CALLBACK(view_drag_leave), v);
+    g_signal_connect(v->canvas, "drag-drop", G_CALLBACK(view_drag_drop), v);
+    g_signal_connect(v->canvas, "drag-data-received",
+                     G_CALLBACK(view_drag_data_received), v);
     g_signal_connect(v->canvas, "leave-notify-event",
                      G_CALLBACK(view_leave_notify), v);
     gtk_container_add(GTK_CONTAINER(v->overlay), v->canvas);
@@ -2734,6 +3109,10 @@ static void atx_file_view_class_init(AtxFileViewClass *klass) {
         g_signal_new("extra-context-menu", G_TYPE_FROM_CLASS(klass),
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 4,
                      G_TYPE_STRING, G_TYPE_INT, G_TYPE_DOUBLE, G_TYPE_DOUBLE);
+    signals[SIG_PATHS_DROPPED] =
+        g_signal_new("paths-dropped", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+                     G_TYPE_STRV, G_TYPE_STRING, G_TYPE_BOOLEAN);
 }
 
 GtkWidget *atx_file_view_new(void) {

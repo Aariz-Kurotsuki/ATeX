@@ -89,5 +89,8 @@ bool atx_file_view_is_renaming(AtxFileView *view);
 /* "pin-clicked" (const char *path) */
 /* "extra-context-menu" (const char *path, int section, double x, double y)
  * section: 0 = Favorites, 1 = Recent */
+/* "paths-dropped" (char **srcs, const char *dest, gboolean copy)
+ * Local paths dropped from inside or outside ATEX; dest is the folder the
+ * user dropped on (a folder tile/row or the current folder). */
 
 #endif
