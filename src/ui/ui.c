@@ -6367,12 +6367,12 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
 
     /* Theme tab */
     GtkWidget *theme_page = ui_settings_page(notebook, "Theme");
-    const char *theme_ids[16];
-    const char *theme_labels[16];
+    const char *theme_ids[32];
+    const char *theme_labels[32];
     int nthemes = 0;
     theme_ids[nthemes] = "system";
     theme_labels[nthemes++] = "System (GTK theme)";
-    for (size_t i = 0; i < atx_theme_count(); i++) {
+    for (size_t i = 0; i < atx_theme_count() && nthemes < 30; i++) {
         const AtxThemePreset *p = atx_theme_at(i);
         theme_ids[nthemes] = p->id;
         theme_labels[nthemes++] = p->label;

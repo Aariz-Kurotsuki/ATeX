@@ -37,7 +37,7 @@ dialog closes.
 | `icon_size` | integer | `88` | 48–128, clamped | Grid icon size in pixels. Aliases: `small` (64), `medium` (88), `large` (112). |
 | `density` | enum | `normal` | `compact` / `dense`, `normal` / `regular`, `comfortable` / `spacious` | Row density. |
 | `sidebar_width` | integer | `214` | 160–400, clamped | Sidebar width in pixels. |
-| `theme` | string | `system` | `system`, `light`, `dark`, `midnight`, `nord`, `forest`, `rose`, `custom` | Unknown values fall back to `system`. |
+| `theme` | string | `system` | `system`, `black`, `black-blue`, `black-gold`, `black-rose`, `white`, `white-blue`, `white-gold`, `white-rose`, `light`, `dark`, `midnight`, `nord`, `forest`, `rose`, `custom` | Unknown values fall back to `system`. |
 | `color_bg` … `color_field` | colour | empty | `#rrggbb` or `rrggbb` | 16 palette keys; see below. Invalid values are cleared. |
 | `header_transparency` | integer | `0` | 0–80, clamped | Header bar transparency percentage; a trailing `%` is accepted. |
 | `header_blur` | boolean | `false` | boolean | Ask the compositor to blur behind the header bars. |
@@ -90,8 +90,8 @@ to lowercase `#rrggbb`; an unparsable value clears that key.
 
 ## Theme presets
 
-The Theme tab offers System (follows the GTK theme), six built-in palettes and
-Custom. Selecting a preset writes its full 16-colour palette into the
+The Theme tab offers System (follows the GTK theme), fourteen built-in palettes
+(including the eight ATLAS Black/White family presets) and Custom. Selecting a preset writes its full 16-colour palette into the
 `color_*` keys; `theme=system` clears the custom colours. For `theme=custom`,
 any missing colour is filled from the Light preset. Unknown theme names fall
 back to `system`.
@@ -103,12 +103,25 @@ Values below are listed in palette-key order:
 
 | Preset | `bg` | `surface` | `sidebar` | `header` | `text` | `accent` | `selection_text` | `border` | `hover` | `selection` | `text_dim` | `menu` | `tab` | `status` | `scrollbar` | `field` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Black | `#050505` | `#0d0d0d` | `#0a0a0a` | `#141414` | `#f5f5f5` | `#ffffff` | `#050505` | `#2a2a2a` | `#1c1c1c` | `#ffffff` | `#8c8c8c` | `#141414` | `#0d0d0d` | `#141414` | `#6a6a6a` | `#141414` |
+| Black · Blue | `#050505` | `#0d0d0d` | `#0a0a0a` | `#141414` | `#f5f5f5` | `#60a5fa` | `#050505` | `#2a2a2a` | `#1c2430` | `#60a5fa` | `#8c8c8c` | `#141414` | `#0d0d0d` | `#141414` | `#6a6a6a` | `#141414` |
+| Black · Gold | `#050505` | `#0d0d0d` | `#0a0a0a` | `#141414` | `#f5f5f5` | `#fbbf24` | `#050505` | `#2a2a2a` | `#262014` | `#fbbf24` | `#8c8c8c` | `#141414` | `#0d0d0d` | `#141414` | `#6a6a6a` | `#141414` |
+| Black · Rose | `#050505` | `#0d0d0d` | `#0a0a0a` | `#141414` | `#f5f5f5` | `#f472b6` | `#050505` | `#2a2a2a` | `#281c24` | `#f472b6` | `#8c8c8c` | `#141414` | `#0d0d0d` | `#141414` | `#6a6a6a` | `#141414` |
+| White | `#f0f0f0` | `#ffffff` | `#f7f7f7` | `#ffffff` | `#101010` | `#101010` | `#ffffff` | `#d4d4d4` | `#e8e8e8` | `#101010` | `#6a6a6a` | `#ffffff` | `#ffffff` | `#f0f0f0` | `#9a9a9a` | `#ffffff` |
+| White · Blue | `#f0f0f0` | `#ffffff` | `#f7f7f7` | `#ffffff` | `#101010` | `#2563eb` | `#ffffff` | `#d4d4d4` | `#e3ecfb` | `#2563eb` | `#6a6a6a` | `#ffffff` | `#ffffff` | `#f0f0f0` | `#9a9a9a` | `#ffffff` |
+| White · Gold | `#f0f0f0` | `#ffffff` | `#f7f7f7` | `#ffffff` | `#101010` | `#b45309` | `#ffffff` | `#d4d4d4` | `#f5eee1` | `#b45309` | `#6a6a6a` | `#ffffff` | `#ffffff` | `#f0f0f0` | `#9a9a9a` | `#ffffff` |
+| White · Rose | `#f0f0f0` | `#ffffff` | `#f7f7f7` | `#ffffff` | `#101010` | `#db2777` | `#ffffff` | `#d4d4d4` | `#f9e5ee` | `#db2777` | `#6a6a6a` | `#ffffff` | `#ffffff` | `#f0f0f0` | `#9a9a9a` | `#ffffff` |
 | Light | `#eef1f5` | `#ffffff` | `#e2e7ee` | `#e6eaf0` | `#1b2230` | `#2563eb` | `#ffffff` | `#c4ccd8` | `#dbe5f5` | `#2563eb` | `#5c6677` | `#ffffff` | `#ffffff` | `#e6eaf0` | `#9aa6b8` | `#ffffff` |
 | Dark | `#20242c` | `#2a2f39` | `#191c22` | `#232831` | `#e8ebf2` | `#4c8dff` | `#ffffff` | `#3c4350` | `#343b47` | `#4c8dff` | `#a9b1c3` | `#2a2f39` | `#2a2f39` | `#232831` | `#7b8496` | `#2a2f39` |
 | Midnight | `#0f172a` | `#172136` | `#0c1324` | `#121c30` | `#dbe6ff` | `#38bdf8` | `#04121e` | `#263551` | `#22304d` | `#38bdf8` | `#93a6c9` | `#172136` | `#172136` | `#121c30` | `#64769a` | `#172136` |
 | Nord | `#2e3440` | `#3b4252` | `#272c36` | `#2b303b` | `#eceff4` | `#88c0d0` | `#1e2430` | `#4c566a` | `#434c5e` | `#88c0d0` | `#a7b1c4` | `#3b4252` | `#3b4252` | `#2b303b` | `#7f8a9e` | `#3b4252` |
 | Forest | `#1d2a22` | `#24362b` | `#16221b` | `#1a2820` | `#e6f2e9` | `#4ade80` | `#0a1f12` | `#355443` | `#2d4738` | `#4ade80` | `#9fb8a8` | `#24362b` | `#24362b` | `#1a2820` | `#6b8475` | `#24362b` |
 | Rose | `#f7edf1` | `#fff8fa` | `#efe1e7` | `#f2e5ea` | `#3a2430` | `#d9467a` | `#ffffff` | `#d9bfc9` | `#f6dfe7` | `#d9467a` | `#7a5c68` | `#fff8fa` | `#fff8fa` | `#f2e5ea` | `#b69aa8` | `#fff8fa` |
+
+The eight ATLAS presets keep their canvas, border and text colours identical
+inside each Black/White family; the accent variants only change `accent`,
+`selection` and `hover` (selection, hover glow and focus details), never the
+window, content or primary text colour.
 
 Header glass controls (`header_transparency`, `header_blur`) are separate from
 the palette and affect only the title/tab bar, address/name bar and command

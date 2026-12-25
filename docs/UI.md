@@ -284,8 +284,11 @@ saved when the dialog closes, and a save failure shows a warning.
 
 ### Theme tab
 
-- **Theme preset** — System (follows the GTK theme), Light, Dark, Midnight,
-  Nord, Forest, Rose, or Custom.
+- **Theme preset** — System (follows the GTK theme); the ATLAS Black and White
+  families (Black, Black · Blue, Black · Gold, Black · Rose, White, White ·
+  Blue, White · Gold, White · Rose); Light, Dark, Midnight, Nord, Forest, Rose;
+  or Custom. The ATLAS presets keep pure black or white canvases and change
+  only the accent colour (selection, hover glow, focus details).
 - **Sixteen colour pickers** — Window background, Content background, Sidebar
   background, Header / toolbar, Text, Accent / selection, Selection text,
   Borders, Hover / highlight, Selected item, Secondary text, Menus / popups,

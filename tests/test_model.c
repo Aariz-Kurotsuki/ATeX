@@ -98,8 +98,48 @@ static void test_folder_icons(void) {
 }
 
 static void test_theme_palettes(void) {
-    CHECK(atx_theme_count() >= 4);
+    CHECK(atx_theme_count() >= 14);
     CHECK(atx_theme_at(atx_theme_count()) == NULL);
+    static const char *const atlas_ids[] = {
+        "black", "black-blue", "black-gold", "black-rose",
+        "white", "white-blue", "white-gold", "white-rose"};
+    const AtxThemePreset *atlas[8];
+    for (size_t i = 0; i < 8; i++) {
+        atlas[i] = atx_theme_find(atlas_ids[i]);
+        CHECK(atlas[i] != NULL);
+        if (!atlas[i]) return;
+        CHECK(strcmp(atlas[i]->id, atlas_ids[i]) == 0);
+        CHECK(atx_color_parse_hex(atlas[i]->bg, (char[ATX_COLOR_LEN]){0}));
+    }
+    /* Monochrome canvases and text are shared; only accent/fading slots
+     * differ between the accent variants. */
+    for (size_t i = 0; i < 2; i++) {
+        const AtxThemePreset *base = atlas[i * 4];
+        for (size_t j = 1; j < 4; j++) {
+            const AtxThemePreset *v = atlas[i * 4 + j];
+            CHECK_STR(v->bg, base->bg);
+            CHECK_STR(v->surface, base->surface);
+            CHECK_STR(v->sidebar, base->sidebar);
+            CHECK_STR(v->header, base->header);
+            CHECK_STR(v->text, base->text);
+            CHECK_STR(v->text_dim, base->text_dim);
+            CHECK_STR(v->border, base->border);
+            CHECK_STR(v->menu, base->menu);
+            CHECK_STR(v->tab, base->tab);
+            CHECK_STR(v->status, base->status);
+            CHECK_STR(v->field, base->field);
+            CHECK(strcmp(v->accent, base->accent) != 0);
+            CHECK(strcmp(v->selection, base->selection) != 0);
+        }
+    }
+    CHECK_STR(atlas[0]->bg, "#050505");
+    CHECK_STR(atlas[4]->bg, "#f0f0f0");
+    CHECK_STR(atlas[1]->accent, "#60a5fa");
+    CHECK_STR(atlas[2]->accent, "#fbbf24");
+    CHECK_STR(atlas[3]->accent, "#f472b6");
+    CHECK_STR(atlas[5]->accent, "#2563eb");
+    CHECK_STR(atlas[6]->accent, "#b45309");
+    CHECK_STR(atlas[7]->accent, "#db2777");
     const AtxThemePreset *dark = atx_theme_find("dark");
     CHECK(dark != NULL);
     if (dark) {

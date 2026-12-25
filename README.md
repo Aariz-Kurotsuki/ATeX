@@ -106,8 +106,11 @@ stderr with elapsed timestamps and nothing is logged when the flag is absent.
   [docs/SEARCH.md](docs/SEARCH.md) and the status-bar constellation indicator
   (`atfind: index` or `atfind: scan`).
 - **Settings & themes** — More > Settings is a tabbed dialog with live preview
-  that saves on close: System plus Light, Dark, Midnight, Nord, Forest and Rose
-  presets, Custom mode with 16 colour pickers also applied to dialogs, header
+  that saves on close: System plus the ATLAS Black and White families (Black,
+  Black · Blue, Black · Gold, Black · Rose, White, White · Blue, White · Gold,
+  White · Rose — pure black/white canvases where the accent variants tint only
+  selection, hover and focus details), plus Light, Dark, Midnight, Nord, Forest
+  and Rose presets, Custom mode with 16 colour pickers also applied to dialogs, header
   glass controls (Header transparency 0–80% and compositor blur affecting only
   the title/tab, address and command bars, opaque fallback), layout controls
   (icon size 48–128 px, density, sidebar width 160–400 px, default view, hidden

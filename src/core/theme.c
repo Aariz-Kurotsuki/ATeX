@@ -3,6 +3,42 @@
 #include <string.h>
 
 static const AtxThemePreset presets[] = {
+    /* ATLAS monochrome family. Main canvases stay pure black or white; the
+     * accent variants tint only selection, hover and focus/highlight details
+     * (never the canvas or primary text). Canvas, border and text slots are
+     * identical within each family. */
+    {"black", "Black",
+     "#050505", "#0d0d0d", "#0a0a0a", "#141414", "#f5f5f5",
+     "#ffffff", "#050505", "#2a2a2a",
+     "#1c1c1c", "#ffffff", "#8c8c8c", "#141414", "#0d0d0d", "#141414", "#6a6a6a", "#141414"},
+    {"black-blue", "Black · Blue",
+     "#050505", "#0d0d0d", "#0a0a0a", "#141414", "#f5f5f5",
+     "#60a5fa", "#050505", "#2a2a2a",
+     "#1c2430", "#60a5fa", "#8c8c8c", "#141414", "#0d0d0d", "#141414", "#6a6a6a", "#141414"},
+    {"black-gold", "Black · Gold",
+     "#050505", "#0d0d0d", "#0a0a0a", "#141414", "#f5f5f5",
+     "#fbbf24", "#050505", "#2a2a2a",
+     "#262014", "#fbbf24", "#8c8c8c", "#141414", "#0d0d0d", "#141414", "#6a6a6a", "#141414"},
+    {"black-rose", "Black · Rose",
+     "#050505", "#0d0d0d", "#0a0a0a", "#141414", "#f5f5f5",
+     "#f472b6", "#050505", "#2a2a2a",
+     "#281c24", "#f472b6", "#8c8c8c", "#141414", "#0d0d0d", "#141414", "#6a6a6a", "#141414"},
+    {"white", "White",
+     "#f0f0f0", "#ffffff", "#f7f7f7", "#ffffff", "#101010",
+     "#101010", "#ffffff", "#d4d4d4",
+     "#e8e8e8", "#101010", "#6a6a6a", "#ffffff", "#ffffff", "#f0f0f0", "#9a9a9a", "#ffffff"},
+    {"white-blue", "White · Blue",
+     "#f0f0f0", "#ffffff", "#f7f7f7", "#ffffff", "#101010",
+     "#2563eb", "#ffffff", "#d4d4d4",
+     "#e3ecfb", "#2563eb", "#6a6a6a", "#ffffff", "#ffffff", "#f0f0f0", "#9a9a9a", "#ffffff"},
+    {"white-gold", "White · Gold",
+     "#f0f0f0", "#ffffff", "#f7f7f7", "#ffffff", "#101010",
+     "#b45309", "#ffffff", "#d4d4d4",
+     "#f5eee1", "#b45309", "#6a6a6a", "#ffffff", "#ffffff", "#f0f0f0", "#9a9a9a", "#ffffff"},
+    {"white-rose", "White · Rose",
+     "#f0f0f0", "#ffffff", "#f7f7f7", "#ffffff", "#101010",
+     "#db2777", "#ffffff", "#d4d4d4",
+     "#f9e5ee", "#db2777", "#6a6a6a", "#ffffff", "#ffffff", "#f0f0f0", "#9a9a9a", "#ffffff"},
     {"light", "Light",
      "#eef1f5", "#ffffff", "#e2e7ee", "#e6eaf0", "#1b2230",
      "#2563eb", "#ffffff", "#c4ccd8",
