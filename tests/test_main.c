@@ -265,6 +265,8 @@ static void test_config(const char *tmp) {
     CHECK(cfg.watch == true);
     CHECK(cfg.thumbnails == false);
     CHECK(cfg.terminal == false);
+    CHECK_STR(cfg.editor, "ask");
+    CHECK_STR(cfg.terminal_app, "atlas");
 
     snprintf(path, sizeof path, "%s/atex/atex.conf", dir);
     char *p = atx_path_dirname_dup(path, &err);
@@ -308,6 +310,8 @@ static void test_config(const char *tmp) {
         "watch = off\n"
         "thumbnails = true\n"
         "terminal = yes\n"
+        "editor = cosmic-edit\n"
+        "terminal_app = kitty\n"
         "malformed line without equals\n";
     CHECK(atx_write_file_atomic(path, conf, strlen(conf), &err) == 0);
     CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
@@ -343,8 +347,11 @@ static void test_config(const char *tmp) {
     CHECK(cfg.watch == false);
     CHECK(cfg.thumbnails == true);
     CHECK(cfg.terminal == true);
+    CHECK_STR(cfg.editor, "cosmic-edit");
+    CHECK_STR(cfg.terminal_app, "kitty");
 
-    const char *conf2 = "view = compact\nsort = bogus\nshow_hidden = maybe\n";
+    const char *conf2 =
+        "view = compact\nsort = bogus\nshow_hidden = maybe\neditor = lyra\n";
     CHECK(atx_write_file_atomic(path, conf2, strlen(conf2), &err) == 0);
     CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
     CHECK(cfg.view == ATX_VIEW_LIST);
@@ -355,6 +362,8 @@ static void test_config(const char *tmp) {
     CHECK(cfg.sidebar_width == 214);
     CHECK_STR(cfg.theme, "system");
     CHECK_STR(cfg.color_bg, "");
+    CHECK_STR(cfg.editor, "atlas-edit"); /* legacy lyra alias */
+    CHECK_STR(cfg.terminal_app, "atlas"); /* default */
 
     /* Preset names canonicalize colors; invalid values are ignored. */
     const char *conf3 =
@@ -380,6 +389,9 @@ static void test_config(const char *tmp) {
 
     cfg.icon_size = 72;
     cfg.view = ATX_VIEW_DETAILS;
+    snprintf(cfg.editor, sizeof cfg.editor, "%s", "atlas-edit");
+    snprintf(cfg.terminal_app, sizeof cfg.terminal_app, "%s",
+             "xfce4-terminal");
     CHECK(atx_config_save(&cfg, &dirs, &err) == 0);
     CHECK(atx_config_save(&cfg, NULL, &err) != 0);
     CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
@@ -391,6 +403,8 @@ static void test_config(const char *tmp) {
     CHECK(cfg.header_transparency == 0);
     CHECK(cfg.header_blur == false);
     CHECK(cfg.watch == true);
+    CHECK_STR(cfg.editor, "atlas-edit");
+    CHECK_STR(cfg.terminal_app, "xfce4-terminal");
 
     snprintf(cfg.theme, sizeof cfg.theme, "%s", "custom");
     strcpy(cfg.color_bg, "#101010");
@@ -430,11 +444,23 @@ static void test_config(const char *tmp) {
     CHECK(cfg.sidebar_width == 180);
     CHECK(cfg.header_transparency == 45);
     CHECK(cfg.header_blur == true);
-    const char *conf5 = "header_transparency = -4\nheader_blur = no\n";
+    CHECK_STR(cfg.editor, "atlas-edit");
+    CHECK_STR(cfg.terminal_app, "xfce4-terminal");
+    const char *conf5 =
+        "header_transparency = -4\nheader_blur = no\nlyra_suggest = no\nopen_terminal = system\n";
     CHECK(atx_write_file_atomic(path, conf5, strlen(conf5), &err) == 0);
     CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
     CHECK(cfg.header_transparency == 0);
     CHECK(cfg.header_blur == false);
+    CHECK_STR(cfg.editor, "ask"); /* legacy lyra_suggest = no */
+    CHECK_STR(cfg.terminal_app, "embedded"); /* legacy system choice */
+
+    /* Malformed app ids are ignored, leaving defaults. */
+    const char *conf6 = "editor = ../evil\nterminal_app = bad id\n";
+    CHECK(atx_write_file_atomic(path, conf6, strlen(conf6), &err) == 0);
+    CHECK(atx_config_load(&cfg, &dirs, &err) == 0);
+    CHECK_STR(cfg.editor, "ask");
+    CHECK_STR(cfg.terminal_app, "atlas");
 
     atx_dirs_free(&dirs);
 }

@@ -85,17 +85,23 @@ terminal functions. In that build:
 - the command bar Terminal toggle and More > Show terminal panel are disabled;
 - Settings > Layout disables the checkbox with tooltip
   `Built without libvterm — terminal panel unavailable`;
-- the context menu's **Open in Terminal** tries external emulators instead:
-  `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`,
-  `alacritty`, `kitty`, `foot`, `xterm`, in that order. Each is launched in the
-  current folder with an argument vector (no shell string). If none is found
-  the status bar says `No terminal emulator found`; launch failures report
-  `Cannot open terminal: …`.
+- the context menu's **Open in Terminal** uses the terminal selected in
+  Settings > Layout > Default applications > Open in Terminal (`terminal_app`),
+  which lists every discovered terminal emulator. The default `atlas` first
+  tries `atlas-terminal` (ATLAS Terminal), launched in the current folder as
+  `atlas-terminal -d <folder>`. If it is not installed, or the configured app
+  is missing, ATEX falls back to any discovered terminal (desktop
+  TerminalEmulator entries, PATH fallbacks and `$TERMINAL`). Each is launched
+  in the current folder with an argument vector (no shell string). If none is
+  found the status bar says `No terminal emulator found`; launch failures
+  report `Cannot open <terminal>: …`.
 - If the terminal is somehow requested, the panel reports
   `Terminal support unavailable (built without libvterm)`.
 
-With libvterm available, **Open in Terminal** opens the embedded panel in the
-current folder instead of an external emulator.
+With libvterm available, **Open in Terminal** still prefers `atlas-terminal`
+when it is installed, and otherwise opens the embedded panel in the current
+folder instead of an external emulator. If `atlas-terminal` cannot be spawned,
+ATEX falls through to the embedded panel and then the external fallbacks.
 
 ## No polling or daemons
 

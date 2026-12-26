@@ -33,6 +33,7 @@
 #include "ops/ops.h"
 #include "query/query.h"
 #include "status/status.h"
+#include "ui/apps.h"
 #include "ui/chooser.h"
 #include "ui/debug.h"
 #include "ui/portal.h"
@@ -137,6 +138,8 @@ typedef struct {
     GtkWidget *settings_sidebar_scale;
     GtkWidget *settings_sidebar_value;
     GtkWidget *settings_view_combo;
+    GtkWidget *settings_editor_combo;
+    GtkWidget *settings_terminal_combo;
     GtkWidget *settings_hidden_check;
     GtkWidget *settings_transparency_scale;
     GtkWidget *settings_transparency_value;
@@ -191,6 +194,9 @@ static void ui_open_admin_window(AtxUi *ui, const char *path);
 static void ui_ctx_open_admin(GtkMenuItem *item, gpointer data);
 static void ui_preview_open(AtxUi *ui, const char *path);
 static void ui_preview_close(AtxUi *ui);
+static char *ui_content_type_for_path(const char *path);
+static void ui_record_recent(AtxUi *ui, const char *path);
+static void ui_settings_sync_controls(AtxUi *ui);
 static void ui_search_stop(AtxUi *ui, bool clear_entry);
 static void ui_update_atfind_indicator(AtxUi *ui);
 static void ui_runtime_stop(AtxUi *ui);
@@ -2780,17 +2786,211 @@ static void ui_build_preview(AtxUi *ui) {
 
 /* ---------------- selection / activation ---------------- */
 
-static void ui_activate_path(AtxUi *ui, const char *path) {
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        ui_navigate_at(ui, path);
-        return;
+static bool ui_content_type_is_text(const char *ctype) {
+    if (!ctype || !*ctype) return false;
+    if (g_str_has_prefix(ctype, "text/")) return true;
+    if (g_content_type_is_a(ctype, "text/plain")) return true;
+    static const char *const extras[] = {
+        "application/json", "application/xml", "application/javascript",
+        "application/x-shellscript", "application/x-perl",
+        "application/x-python", "application/x-zerosize",
+        "application/x-desktop", "application/x-yaml", "application/toml"
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(extras); i++)
+        if (g_content_type_equals(ctype, extras[i])) return true;
+    return false;
+}
+
+static bool ui_path_is_text_file(const char *path) {
+    char *ctype = ui_content_type_for_path(path);
+    bool is_text = ui_content_type_is_text(ctype);
+    g_free(ctype);
+    return is_text;
+}
+
+/* Resolve the configured terminal preference: a discovered terminal entry,
+ * the embedded panel, or NULL when nothing is available. terms must be
+ * zero-initialized; the caller owns clearing it. */
+static const AtxAppEntry *ui_resolve_terminal(AtxUi *ui, AtxAppList *terms,
+                                              bool *use_embedded) {
+    atx_apps_discover(ATX_APP_TERMINAL, terms);
+    *use_embedded = false;
+    const char *pref = ui->cfg.terminal_app;
+    bool embedded_ok = atx_terminal_available() && ui->term_revealer;
+    if (pref && strcmp(pref, "embedded") == 0) {
+        if (embedded_ok) {
+            *use_embedded = true;
+            return NULL;
+        }
+        pref = "atlas";
     }
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-        atx_entry_is_image_name(path)) {
-        ui_preview_open(ui, path);
-        return;
+    if (!pref || !*pref || strcmp(pref, "atlas") == 0) {
+        const AtxAppEntry *atlas = atx_apps_find(terms, "atlas-terminal");
+        if (atlas) return atlas;
+        if (embedded_ok) {
+            *use_embedded = true;
+            return NULL;
+        }
+        return terms->count > 0 ? &terms->items[0] : NULL;
     }
+    const AtxAppEntry *entry = atx_apps_find(terms, pref);
+    if (entry) return entry;
+    const AtxAppEntry *atlas = atx_apps_find(terms, "atlas-terminal");
+    if (atlas) return atlas;
+    if (embedded_ok) {
+        *use_embedded = true;
+        return NULL;
+    }
+    return terms->count > 0 ? &terms->items[0] : NULL;
+}
+
+/* Id that should be selected in the Settings terminal list. */
+static const char *ui_terminal_active_id(AtxUi *ui, const AtxAppList *terms) {
+    const char *pref = ui->cfg.terminal_app;
+    bool embedded_ok = atx_terminal_available() && ui->term_revealer;
+    if (!pref || !*pref || strcmp(pref, "atlas") == 0) {
+        if (atx_apps_find(terms, "atlas-terminal")) return "atlas-terminal";
+        if (embedded_ok) return "embedded";
+        return terms->count > 0 ? terms->items[0].id : "atlas";
+    }
+    if (strcmp(pref, "embedded") == 0) {
+        if (embedded_ok) return "embedded";
+        if (atx_apps_find(terms, "atlas-terminal")) return "atlas-terminal";
+        return terms->count > 0 ? terms->items[0].id : "embedded";
+    }
+    if (atx_apps_find(terms, pref)) return pref;
+    if (atx_apps_find(terms, "atlas-terminal")) return "atlas-terminal";
+    if (embedded_ok) return "embedded";
+    return terms->count > 0 ? terms->items[0].id : pref;
+}
+
+/* First-open picker listing every available editor, with Lyra first/default.
+ * Returns the selected app id, or NULL when the user cancels. */
+static char *ui_choose_editor_dialog(AtxUi *ui, const char *path,
+                                     const AtxAppList *editors) {
+    GtkWidget *d = gtk_dialog_new_with_buttons(
+        "Open text file", GTK_WINDOW(ui->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Open", GTK_RESPONSE_OK, NULL);
+    ui_tag_dialog(d);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
+    gtk_container_set_border_width(GTK_CONTAINER(area), 14);
+    gtk_box_set_spacing(GTK_BOX(area), 10);
+
+    char *base = g_path_get_basename(path);
+    char *msg = g_strdup_printf(
+        "Lyra (atlas-edit) is available.\nOpen \"%s\" with:",
+        (base && base[0]) ? base : path);
+    GtkWidget *label = gtk_label_new(msg);
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 48);
+    gtk_box_pack_start(GTK_BOX(area), label, FALSE, FALSE, 0);
+
+    GtkListStore *store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    GtkTreeIter it;
+    int default_idx = -1;
+    for (size_t i = 0; i < editors->count; i++) {
+        const AtxAppEntry *e = &editors->items[i];
+        char *lab = e->terminal
+                        ? g_strdup_printf("%s (in terminal)", e->name)
+                        : g_strdup(e->name);
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, e->id, 1, lab, -1);
+        g_free(lab);
+        if (strcmp(e->id, "atlas-edit") == 0) default_idx = (int)i;
+    }
+    GtkWidget *combo = gtk_combo_box_new_with_model(GTK_TREE_MODEL(store));
+    g_object_unref(store);
+    GtkCellRenderer *cell = gtk_cell_renderer_text_new();
+    gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(combo), cell, TRUE);
+    gtk_cell_layout_add_attribute(GTK_CELL_LAYOUT(combo), cell, "text", 1);
+    if (default_idx < 0 && editors->count > 0) default_idx = 0;
+    if (default_idx >= 0)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(combo), default_idx);
+    gtk_widget_set_hexpand(combo, TRUE);
+    gtk_box_pack_start(GTK_BOX(area), combo, FALSE, FALSE, 0);
+
+    GtkWidget *hint = gtk_label_new(
+        "This choice is remembered for all text files; change it later in "
+        "ATEX Settings.");
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 48);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint),
+                                "dim-label");
+    gtk_box_pack_start(GTK_BOX(area), hint, FALSE, FALSE, 0);
+
+    gtk_widget_show_all(d);
+    char *chosen = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+        GtkTreeIter sel;
+        if (gtk_combo_box_get_active_iter(GTK_COMBO_BOX(combo), &sel)) {
+            GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(combo));
+            gtk_tree_model_get(model, &sel, 0, &chosen, -1);
+        }
+    }
+    gtk_widget_destroy(d);
+    g_free(msg);
+    g_free(base);
+    return chosen;
+}
+
+static bool ui_launch_editor_entry(AtxUi *ui, const AtxAppEntry *entry,
+                                   const char *path) {
+    if (!entry) return false;
+    char *term_id = NULL;
+    char *term_exe = NULL;
+    AtxAppList terms;
+    memset(&terms, 0, sizeof terms);
+    if (entry->terminal) {
+        bool embedded = false;
+        const AtxAppEntry *term = ui_resolve_terminal(ui, &terms, &embedded);
+        if (!term || !atx_apps_terminal_runs_commands(term->id)) {
+            /* Prefer a terminal that can launch a command with arguments. */
+            const AtxAppEntry *alt = NULL;
+            for (size_t i = 0; i < terms.count; i++) {
+                if (atx_apps_terminal_runs_commands(terms.items[i].id)) {
+                    alt = &terms.items[i];
+                    break;
+                }
+            }
+            if (alt) {
+                term = alt;
+            } else {
+                ui_set_status(
+                    ui, NULL,
+                    "No terminal emulator can launch this editor directly");
+                atx_apps_clear(&terms);
+                return false;
+            }
+        }
+        term_id = g_strdup(term->id);
+        term_exe = g_strdup(term->exe);
+    }
+    GError *gerr = NULL;
+    bool ok = atx_apps_launch_editor(entry, path, term_id, term_exe, &gerr);
+    if (ok) {
+        ui_record_recent(ui, path);
+        char *status = g_strdup_printf("Opened in %s", entry->name);
+        ui_set_status(ui, NULL, status);
+        g_free(status);
+    } else {
+        char msg[512];
+        snprintf(msg, sizeof msg, "Cannot open in %s: %s", entry->name,
+                 gerr ? gerr->message : "launch failed");
+        ui_show_message(ui, GTK_MESSAGE_WARNING, "ATEX", msg);
+    }
+    if (gerr) g_error_free(gerr);
+    g_free(term_id);
+    g_free(term_exe);
+    atx_apps_clear(&terms);
+    return ok;
+}
+
+static void ui_launch_default_app(AtxUi *ui, const char *path) {
     GError *gerr = NULL;
     char *uri = g_filename_to_uri(path, NULL, &gerr);
     if (!uri) {
@@ -2809,12 +3009,66 @@ static void ui_activate_path(AtxUi *ui, const char *path) {
         ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
         if (gerr) g_error_free(gerr);
     } else {
-        AtxError rerr;
-        atx_error_clear(&rerr);
-        if (atx_recent_add(&ui->recent, &ui->dirs, path, &rerr) == 0)
-            atx_file_view_refresh_quick_lists(ATX_FILE_VIEW(ui->view));
+        ui_record_recent(ui, path);
     }
     g_free(uri);
+}
+
+static void ui_activate_path(AtxUi *ui, const char *path) {
+    struct stat st;
+    bool have = stat(path, &st) == 0;
+    if (have && S_ISDIR(st.st_mode)) {
+        ui_navigate_at(ui, path);
+        return;
+    }
+    if (have && S_ISREG(st.st_mode) && atx_entry_is_image_name(path)) {
+        ui_preview_open(ui, path);
+        return;
+    }
+    if (have && S_ISREG(st.st_mode) && ui_path_is_text_file(path)) {
+        AtxAppList editors;
+        memset(&editors, 0, sizeof editors);
+        atx_apps_discover(ATX_APP_EDITOR, &editors);
+        const char *pref = ui->cfg.editor[0] ? ui->cfg.editor : "ask";
+        if (strcmp(pref, "ask") == 0) {
+            if (atx_apps_find(&editors, "atlas-edit")) {
+                char *chosen = ui_choose_editor_dialog(ui, path, &editors);
+                if (!chosen) {
+                    atx_apps_clear(&editors);
+                    return;
+                }
+                const AtxAppEntry *entry = atx_apps_find(&editors, chosen);
+                if (entry && strlen(chosen) < sizeof ui->cfg.editor) {
+                    snprintf(ui->cfg.editor, sizeof ui->cfg.editor, "%s",
+                             chosen);
+                    ui_config_save_quiet(ui);
+                    if (ui->settings_dialog) ui_settings_sync_controls(ui);
+                }
+                bool ok = false;
+                if (entry) ok = ui_launch_editor_entry(ui, entry, path);
+                g_free(chosen);
+                atx_apps_clear(&editors);
+                if (ok) return;
+                ui_launch_default_app(ui, path);
+                return;
+            }
+            /* No Lyra installed: fall back to the system handler. */
+        } else {
+            const AtxAppEntry *entry = atx_apps_find(&editors, pref);
+            if (entry) {
+                bool ok = ui_launch_editor_entry(ui, entry, path);
+                atx_apps_clear(&editors);
+                if (ok) return;
+                ui_launch_default_app(ui, path);
+                return;
+            }
+            char status[160];
+            snprintf(status, sizeof status, "%s is not installed", pref);
+            ui_set_status(ui, NULL, status);
+        }
+        atx_apps_clear(&editors);
+    }
+    ui_launch_default_app(ui, path);
 }
 
 static void ui_on_activate(AtxFileView *view, const char *path, gpointer data) {
@@ -4121,34 +4375,47 @@ static void ui_ctx_open_terminal(GtkMenuItem *item, gpointer data) {
     if (ui->ctx_target && stat(ui->ctx_target, &st) == 0 &&
         S_ISDIR(st.st_mode))
         dir = ui->ctx_target;
-    if (atx_terminal_available() && ui->term_revealer) {
-        if (!dir || !dir[0]) dir = ui->dirs.home;
+    if (!dir || !dir[0]) dir = ui->dirs.home;
+    if (!dir || !dir[0]) return;
+
+    AtxAppList terms;
+    memset(&terms, 0, sizeof terms);
+    bool use_embedded = false;
+    const AtxAppEntry *term = ui_resolve_terminal(ui, &terms, &use_embedded);
+    if (use_embedded) {
+        atx_apps_clear(&terms);
         ui_terminal_set_visible(ui, true, dir, true);
         return;
     }
-    if (!dir || !dir[0]) return;
-    static const char *const terms[] = {
-        "x-terminal-emulator", "gnome-terminal", "konsole",
-        "xfce4-terminal", "alacritty", "kitty", "foot", "xterm"
-    };
-    for (size_t i = 0; i < G_N_ELEMENTS(terms); i++) {
-        char *exe = g_find_program_in_path(terms[i]);
-        if (!exe) continue;
-        gchar *argv[2] = {exe, NULL};
-        GError *gerr = NULL;
-        gboolean ok = g_spawn_async(dir, argv, NULL, G_SPAWN_DEFAULT, NULL,
-                                    NULL, NULL, &gerr);
-        g_free(exe);
-        if (!ok) {
-            char msg[512];
-            snprintf(msg, sizeof msg, "Cannot open terminal: %s",
-                     gerr ? gerr->message : "unknown error");
-            ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
-            if (gerr) g_error_free(gerr);
-        }
+    if (!term) {
+        atx_apps_clear(&terms);
+        ui_set_status(ui, NULL, "No terminal emulator found");
         return;
     }
-    ui_set_status(ui, NULL, "No terminal emulator found");
+    char *term_id = g_strdup(term->id);
+    char *term_exe = g_strdup(term->exe);
+    char *term_name = g_strdup(term->name);
+    atx_apps_clear(&terms);
+    GError *gerr = NULL;
+    bool ok = atx_apps_spawn_terminal(term_exe, term_id, dir, &gerr);
+    if (!ok) {
+        if (atx_terminal_available() && ui->term_revealer) {
+            if (gerr) g_error_free(gerr);
+            g_free(term_id);
+            g_free(term_exe);
+            g_free(term_name);
+            ui_terminal_set_visible(ui, true, dir, true);
+            return;
+        }
+        char msg[512];
+        snprintf(msg, sizeof msg, "Cannot open %s: %s", term_name,
+                 gerr ? gerr->message : "unknown error");
+        ui_show_message(ui, GTK_MESSAGE_ERROR, "ATEX", msg);
+        if (gerr) g_error_free(gerr);
+    }
+    g_free(term_id);
+    g_free(term_exe);
+    g_free(term_name);
 }
 
 static void ui_ctx_properties(GtkMenuItem *item, gpointer data) {
@@ -4265,12 +4532,55 @@ static void ui_ctx_properties(GtkMenuItem *item, gpointer data) {
     g_free(loc);
 }
 
+static char *ui_content_type_for_path(const char *path) {
+    GFile *file = g_file_new_for_path(path);
+    GFileInfo *info = g_file_query_info(
+        file, G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+        G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    char *ctype = NULL;
+    if (info) {
+        const char *ct = g_file_info_get_content_type(info);
+        if (ct && *ct) ctype = g_strdup(ct);
+        g_object_unref(info);
+    }
+    g_object_unref(file);
+
+    /* Fall back to sniffing a small prefix when the filesystem/extension
+       lookup only yields the generic binary type. */
+    if (!ctype || g_strcmp0(ctype, "application/octet-stream") == 0) {
+        g_free(ctype);
+        ctype = g_content_type_guess(path, NULL, 0, NULL);
+        if (!ctype || g_strcmp0(ctype, "application/octet-stream") == 0) {
+            GFile *f = g_file_new_for_path(path);
+            GFileInputStream *in = g_file_read(f, NULL, NULL);
+            if (in) {
+                guchar buf[4096];
+                gssize n = g_input_stream_read(G_INPUT_STREAM(in), buf,
+                                               sizeof buf, NULL, NULL);
+                g_input_stream_close(G_INPUT_STREAM(in), NULL, NULL);
+                g_object_unref(in);
+                if (n > 0) {
+                    char *sniffed = g_content_type_guess(
+                        path, buf, (gsize)n, NULL);
+                    if (sniffed) {
+                        g_free(ctype);
+                        ctype = sniffed;
+                    }
+                }
+            }
+            g_object_unref(f);
+        }
+    }
+    if (!ctype) ctype = g_strdup("application/octet-stream");
+    return ctype;
+}
+
 static void ui_ctx_open_with(GtkMenuItem *item, gpointer data) {
     (void)item;
     AtxUi *ui = data;
     if (!ui->ctx_target) return;
     char *path = g_strdup(ui->ctx_target);
-    char *ctype = g_content_type_guess(path, NULL, 0, NULL);
+    char *ctype = ui_content_type_for_path(path);
     GtkWidget *d = gtk_dialog_new_with_buttons(
         "Open With", GTK_WINDOW(ui->window),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Cancel",
@@ -4280,8 +4590,12 @@ static void ui_ctx_open_with(GtkMenuItem *item, gpointer data) {
     gtk_window_set_default_size(GTK_WINDOW(d), 440, 400);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(d));
     GtkWidget *chooser = gtk_app_chooser_widget_new(ctype);
-    gtk_app_chooser_widget_set_show_default(
-        GTK_APP_CHOOSER_WIDGET(chooser), TRUE);
+    GtkAppChooserWidget *acw = GTK_APP_CHOOSER_WIDGET(chooser);
+    gtk_app_chooser_widget_set_show_default(acw, TRUE);
+    gtk_app_chooser_widget_set_show_recommended(acw, TRUE);
+    gtk_app_chooser_widget_set_show_fallback(acw, TRUE);
+    gtk_app_chooser_widget_set_show_other(acw, TRUE);
+    gtk_app_chooser_widget_set_show_all(acw, TRUE);
     gtk_widget_set_vexpand(chooser, TRUE);
     gtk_container_add(GTK_CONTAINER(area), chooser);
     gtk_widget_show_all(d);
@@ -6480,6 +6794,72 @@ static void ui_settings_sync_colors(AtxUi *ui) {
     }
 }
 
+static GtkWidget *ui_combo_from_store(GtkListStore *store,
+                                     const char *active_id) {
+    GtkWidget *combo = gtk_combo_box_new_with_model(GTK_TREE_MODEL(store));
+    g_object_unref(store);
+    GtkCellRenderer *cell = gtk_cell_renderer_text_new();
+    gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(combo), cell, TRUE);
+    gtk_cell_layout_add_attribute(GTK_CELL_LAYOUT(combo), cell, "text", 1);
+    if (active_id && *active_id) ui_combo_set_id(combo, active_id);
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(combo)) < 0)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0);
+    return combo;
+}
+
+static GtkWidget *ui_editor_combo_new(const AtxAppList *editors,
+                                      const char *active_id) {
+    GtkListStore *store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    GtkTreeIter it;
+    gtk_list_store_append(store, &it);
+    gtk_list_store_set(store, &it, 0, "ask", 1,
+                       "Ask once (suggest Lyra)", -1);
+    bool found = active_id && strcmp(active_id, "ask") == 0;
+    for (size_t i = 0; i < editors->count; i++) {
+        const AtxAppEntry *e = &editors->items[i];
+        char *label = e->terminal
+                          ? g_strdup_printf("%s (in terminal)", e->name)
+                          : g_strdup(e->name);
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, e->id, 1, label, -1);
+        g_free(label);
+        if (active_id && strcmp(active_id, e->id) == 0) found = true;
+    }
+    if (active_id && *active_id && !found) {
+        char *label = g_strdup_printf("%s (not installed)", active_id);
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, active_id, 1, label, -1);
+        g_free(label);
+    }
+    return ui_combo_from_store(store, active_id);
+}
+
+static GtkWidget *ui_terminal_combo_new(const AtxAppList *terms,
+                                        const char *active_id) {
+    GtkListStore *store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    GtkTreeIter it;
+    bool found = false;
+    for (size_t i = 0; i < terms->count; i++) {
+        const AtxAppEntry *e = &terms->items[i];
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, e->id, 1, e->name, -1);
+        if (active_id && strcmp(active_id, e->id) == 0) found = true;
+    }
+    if (atx_terminal_available()) {
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, "embedded", 1,
+                           "Embedded terminal panel", -1);
+        if (active_id && strcmp(active_id, "embedded") == 0) found = true;
+    }
+    if (active_id && *active_id && !found) {
+        char *label = g_strdup_printf("%s (not installed)", active_id);
+        gtk_list_store_append(store, &it);
+        gtk_list_store_set(store, &it, 0, active_id, 1, label, -1);
+        g_free(label);
+    }
+    return ui_combo_from_store(store, active_id);
+}
+
 static void ui_settings_sync_controls(AtxUi *ui) {
     if (!ui || !ui->settings_dialog) return;
     bool old = ui->settings_syncing;
@@ -6514,6 +6894,18 @@ static void ui_settings_sync_controls(AtxUi *ui) {
                            ? "details"
                            : (ui->cfg.view == ATX_VIEW_LIST ? "list" : "grid");
     ui_combo_set_id(ui->settings_view_combo, view);
+    if (ui->settings_editor_combo) {
+        const char *eid = ui->cfg.editor[0] ? ui->cfg.editor : "ask";
+        ui_combo_set_id(ui->settings_editor_combo, eid);
+    }
+    if (ui->settings_terminal_combo) {
+        AtxAppList terms;
+        memset(&terms, 0, sizeof terms);
+        atx_apps_discover(ATX_APP_TERMINAL, &terms);
+        const char *tid = ui_terminal_active_id(ui, &terms);
+        ui_combo_set_id(ui->settings_terminal_combo, tid);
+        atx_apps_clear(&terms);
+    }
     if (ui->settings_hidden_check) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->settings_hidden_check),
                                      ui->cfg.show_hidden);
@@ -6682,6 +7074,27 @@ static void ui_settings_view_changed(GtkComboBox *combo, gpointer data) {
     ui_apply_default_view(ui);
 }
 
+static void ui_settings_editor_changed(GtkComboBox *combo, gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    char *id = ui_combo_get_id(GTK_WIDGET(combo));
+    if (!id) return;
+    if (*id && strlen(id) < sizeof ui->cfg.editor)
+        snprintf(ui->cfg.editor, sizeof ui->cfg.editor, "%s", id);
+    g_free(id);
+}
+
+static void ui_settings_terminal_app_changed(GtkComboBox *combo,
+                                             gpointer data) {
+    AtxUi *ui = data;
+    if (ui->settings_syncing) return;
+    char *id = ui_combo_get_id(GTK_WIDGET(combo));
+    if (!id) return;
+    if (*id && strlen(id) < sizeof ui->cfg.terminal_app)
+        snprintf(ui->cfg.terminal_app, sizeof ui->cfg.terminal_app, "%s", id);
+    g_free(id);
+}
+
 static void ui_settings_hidden_toggled(GtkToggleButton *btn, gpointer data) {
     AtxUi *ui = data;
     if (ui->settings_syncing || ui->syncing_hidden) return;
@@ -6764,6 +7177,8 @@ static void ui_settings_reset_layout(GtkButton *btn, gpointer data) {
     ui->cfg.density = ATX_DENSITY_NORMAL;
     ui->cfg.sidebar_width = 214;
     ui->cfg.view = ATX_VIEW_GRID;
+    snprintf(ui->cfg.editor, sizeof ui->cfg.editor, "%s", "ask");
+    snprintf(ui->cfg.terminal_app, sizeof ui->cfg.terminal_app, "%s", "atlas");
     if (ui->view) {
         atx_file_view_set_icon_size(ATX_FILE_VIEW(ui->view),
                                     ui->cfg.icon_size);
@@ -6800,6 +7215,8 @@ static void ui_settings_destroyed(GtkWidget *widget, gpointer data) {
     ui->settings_sidebar_scale = NULL;
     ui->settings_sidebar_value = NULL;
     ui->settings_view_combo = NULL;
+    ui->settings_editor_combo = NULL;
+    ui->settings_terminal_combo = NULL;
     ui->settings_hidden_check = NULL;
     ui->settings_terminal_check = NULL;
     ui->settings_transparency_scale = NULL;
@@ -7065,6 +7482,34 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
     ui_settings_row(layout_page, "Terminal", term_check);
     ui->settings_terminal_check = term_check;
 
+    ui_settings_heading(layout_page, "Default applications");
+    AtxAppList editors;
+    memset(&editors, 0, sizeof editors);
+    atx_apps_discover(ATX_APP_EDITOR, &editors);
+    ui->settings_editor_combo = ui_editor_combo_new(
+        &editors, ui->cfg.editor[0] ? ui->cfg.editor : "ask");
+    atx_apps_clear(&editors);
+    gtk_widget_set_tooltip_text(
+        ui->settings_editor_combo,
+        "Application used to open text-like files. Every installed text "
+        "editor is listed; choosing one in the first-open prompt updates "
+        "this setting.");
+    ui_settings_row(layout_page, "Text files", ui->settings_editor_combo);
+
+    AtxAppList terms;
+    memset(&terms, 0, sizeof terms);
+    atx_apps_discover(ATX_APP_TERMINAL, &terms);
+    ui->settings_terminal_combo = ui_terminal_combo_new(
+        &terms, ui_terminal_active_id(ui, &terms));
+    atx_apps_clear(&terms);
+    gtk_widget_set_tooltip_text(
+        ui->settings_terminal_combo,
+        "Terminal emulator used by Open in Terminal. Every installed "
+        "terminal is listed, plus the embedded panel when available; if the "
+        "chosen one is missing ATEX falls back gracefully.");
+    ui_settings_row(layout_page, "Open in Terminal",
+                    ui->settings_terminal_combo);
+
     GtkWidget *reset_layout = gtk_button_new_with_label("Reset layout defaults");
     gtk_widget_set_halign(reset_layout, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(layout_page), reset_layout, FALSE, FALSE, 4);
@@ -7100,6 +7545,10 @@ static void ui_settings_open(GtkMenuItem *item, gpointer data) {
                      G_CALLBACK(ui_settings_sidebar_changed), ui);
     g_signal_connect(ui->settings_view_combo, "changed",
                      G_CALLBACK(ui_settings_view_changed), ui);
+    g_signal_connect(ui->settings_editor_combo, "changed",
+                     G_CALLBACK(ui_settings_editor_changed), ui);
+    g_signal_connect(ui->settings_terminal_combo, "changed",
+                     G_CALLBACK(ui_settings_terminal_app_changed), ui);
     g_signal_connect(hidden, "toggled",
                      G_CALLBACK(ui_settings_hidden_toggled), ui);
     g_signal_connect(term_check, "toggled",
@@ -8143,6 +8592,8 @@ static void ui_runtime_stop(AtxUi *ui) {
     ui->term_btn = NULL;
     ui->term_item = NULL;
     ui->settings_terminal_check = NULL;
+    ui->settings_editor_combo = NULL;
+    ui->settings_terminal_combo = NULL;
     ui->terminal = NULL;
     ui->view = NULL;
     ui->window = NULL;

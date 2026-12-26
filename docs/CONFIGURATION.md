@@ -49,11 +49,17 @@ dialog closes.
 | `watch` | boolean | `true` | boolean | Use the on-demand inotify watch for UI refresh. |
 | `thumbnails` | boolean | `false` | boolean | Parsed and saved only; thumbnails have no UI consumer in this release. |
 | `terminal` | boolean | `false` | boolean | Show the embedded terminal panel when libvterm is available. Alias: `show_terminal`. |
+| `editor` | string | `ask` | `ask` or an installed editor app id | Text-file open preference. `ask` shows the editor picker once when Lyra (`atlas-edit`) is installed and remembers the chosen id; any other value is an app id such as `atlas-edit`, `nano`, `vim` or `cosmic-edit`. ATEX discovers installed editors from desktop entries (TextEditor category) and PATH fallbacks; unknown or missing ids fall back to the system handler. Alias: `text_editor`. Legacy `lyra` maps to `atlas-edit`; legacy `system`/`default` and `lyra_suggest`/`suggest_lyra` map to `ask`. |
+| `terminal_app` | string | `atlas` | `atlas`, `embedded`, or an installed terminal app id | Open in Terminal preference. `atlas` prefers `atlas-terminal` when installed, then the embedded panel (when built with libvterm), then any discovered terminal. `embedded` forces the panel; any other value selects a terminal id such as `atlas-terminal`, `kitty`, `xfce4-terminal` or `cosmic-term`. Installed terminals are discovered from desktop entries (TerminalEmulator category), PATH fallbacks and `$TERMINAL`; missing choices fall back gracefully. Alias: `open_terminal`. Legacy `system`/`default` map to `embedded`. |
 
 Boolean keys accept the spellings listed above. Out-of-range numbers are
 clamped to the nearest valid bound. Empty or malformed values fall back to the
 default. `show_terminal` is read as an alias for `terminal`; `sort_desc` is
-read as an alias for `sort_descending`.
+read as an alias for `sort_descending`; `text_editor` is read as an alias for
+`editor`; `open_terminal` is read as an alias for `terminal_app`; legacy
+`lyra`/`system` editor values and `lyra_suggest`/`suggest_lyra` are still
+accepted. App ids are limited to letters, digits, `+`, `-`, `_`, `.` and
+`@` (at most 63 characters); invalid ids are ignored.
 
 ### Saved key order
 
@@ -62,7 +68,8 @@ The UI writes keys in this order:
 `show_hidden`, `sort`, `sort_descending`, `view`, `icon_size`, `density`,
 `sidebar_width`, `theme`, the sixteen `color_*` keys, `header_transparency`,
 `header_blur`, `sidebar_transparency`, `sidebar_blur`, `confirm_delete`,
-`follow_symlinks`, `durable_copies`, `watch`, `thumbnails`, `terminal`.
+`follow_symlinks`, `durable_copies`, `watch`, `thumbnails`, `terminal`,
+`editor`, `terminal_app`.
 
 ### Palette keys
 

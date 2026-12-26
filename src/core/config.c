@@ -49,6 +49,8 @@ void atx_config_init(AtxConfig *cfg) {
     cfg->watch = true;
     cfg->thumbnails = false;
     cfg->terminal = false;
+    snprintf(cfg->editor, sizeof cfg->editor, "%s", "ask");
+    snprintf(cfg->terminal_app, sizeof cfg->terminal_app, "%s", "atlas");
 }
 
 char *atx_config_path(const AtxDirs *dirs, AtxError *err) {
@@ -206,6 +208,20 @@ static char *trim(char *s) {
     return s;
 }
 
+static bool valid_app_id(const char *s) {
+    if (!s || !*s) return false;
+    size_t n = strlen(s);
+    if (n >= ATX_APP_ID_LEN) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '-' ||
+              c == '_' || c == '.' || c == '@'))
+            return false;
+    }
+    return true;
+}
+
 static void apply_pair(AtxConfig *cfg, char *key, char *value) {
     if (lower_eq(key, "show_hidden")) {
         (void)parse_bool(value, &cfg->show_hidden);
@@ -275,6 +291,31 @@ static void apply_pair(AtxConfig *cfg, char *key, char *value) {
     } else if (lower_eq(key, "terminal") ||
                lower_eq(key, "show_terminal")) {
         (void)parse_bool(value, &cfg->terminal);
+    } else if (lower_eq(key, "editor") ||
+               lower_eq(key, "text_editor")) {
+        if (lower_eq(value, "ask"))
+            copy_text(cfg->editor, sizeof cfg->editor, "ask");
+        else if (lower_eq(value, "lyra"))
+            copy_text(cfg->editor, sizeof cfg->editor, "atlas-edit");
+        else if (lower_eq(value, "system") || lower_eq(value, "default"))
+            copy_text(cfg->editor, sizeof cfg->editor, "ask");
+        else if (valid_app_id(value))
+            copy_text(cfg->editor, sizeof cfg->editor, value);
+    } else if (lower_eq(key, "lyra_suggest") ||
+               lower_eq(key, "suggest_lyra")) {
+        /* Legacy boolean prompt; system-default choices now map to ask. */
+        bool suggest = true;
+        if (parse_bool(value, &suggest))
+            copy_text(cfg->editor, sizeof cfg->editor, "ask");
+        (void)suggest;
+    } else if (lower_eq(key, "terminal_app") ||
+               lower_eq(key, "open_terminal")) {
+        if (lower_eq(value, "atlas"))
+            copy_text(cfg->terminal_app, sizeof cfg->terminal_app, "atlas");
+        else if (lower_eq(value, "system") || lower_eq(value, "default"))
+            copy_text(cfg->terminal_app, sizeof cfg->terminal_app, "embedded");
+        else if (valid_app_id(value))
+            copy_text(cfg->terminal_app, sizeof cfg->terminal_app, value);
     } else if (lower_eq(key, "density")) {
         if (lower_eq(value, "compact") || lower_eq(value, "dense"))
             cfg->density = ATX_DENSITY_COMPACT;
@@ -489,6 +530,9 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                               : (saved.density == ATX_DENSITY_COMFORTABLE
                                      ? "comfortable"
                                      : "normal");
+    const char *editor = saved.editor[0] ? saved.editor : "ask";
+    const char *terminal_app =
+        saved.terminal_app[0] ? saved.terminal_app : "atlas";
     char buf[4096];
     int n = snprintf(buf, sizeof buf,
                      "# atex configuration\n"
@@ -525,7 +569,9 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      "durable_copies=%s\n"
                      "watch=%s\n"
                      "thumbnails=%s\n"
-                     "terminal=%s\n",
+                     "terminal=%s\n"
+                     "editor=%s\n"
+                     "terminal_app=%s\n",
                      saved.show_hidden ? "true" : "false", sort,
                      saved.sort_descending ? "true" : "false", view, icon_size,
                      density, sidebar_width, saved.theme, saved.color_bg,
@@ -545,7 +591,8 @@ int atx_config_save(const AtxConfig *cfg, const AtxDirs *dirs, AtxError *err) {
                      saved.durable_copies ? "true" : "false",
                      saved.watch ? "true" : "false",
                      saved.thumbnails ? "true" : "false",
-                     saved.terminal ? "true" : "false");
+                     saved.terminal ? "true" : "false",
+                     editor, terminal_app);
     if (n < 0 || n >= (int)sizeof buf) {
         free(path);
         atx_error_set(err, ATX_ERR_TOO_LARGE, "config too large");

@@ -26,6 +26,8 @@ typedef enum {
     ATX_DENSITY_COMFORTABLE
 } AtxDensity;
 
+#define ATX_APP_ID_LEN 64
+
 typedef struct {
     bool show_hidden;
     AtxSortKey sort_key;
@@ -63,6 +65,10 @@ typedef struct {
     bool watch;
     bool thumbnails;
     bool terminal; /* embedded terminal panel visible */
+    /* "ask", or an installed editor app id such as "atlas-edit". */
+    char editor[ATX_APP_ID_LEN];
+    /* "atlas" (auto: ATLAS-Terminal first), "embedded", or a terminal id. */
+    char terminal_app[ATX_APP_ID_LEN];
 } AtxConfig;
 
 void atx_config_init(AtxConfig *cfg);

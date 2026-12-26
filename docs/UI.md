@@ -209,7 +209,8 @@ mode:
 - **Recent** — a collapsible section listing files opened in ATEX, with name,
   modified time and location. Stored in
   `$XDG_DATA_HOME/atex/recent.tsv` (limit 256 KiB, at most 16 entries), updated
-  whenever ATEX successfully opens a file (double-click, Open, Open With).
+  whenever ATEX successfully opens a file (double-click, Open, Open With, or
+  accepting the Lyra suggestion).
 
 Both Favorites and Recent collapse via their header chevrons. Double-click
 opens an entry. Their context menus offer Open, Copy Path, Add/Edit
@@ -241,11 +242,30 @@ target name is the archive name with a recognised suffix removed (`.tar.gz`,
 `.tar.bz2`, `.tar.xz`, `.tgz`, `.tbz2`, `.txz`, `.zip`, `.tar`,
 case-insensitive), or `<name> extracted` if nothing matches.
 
-**Open in Terminal** opens the embedded terminal panel in the current folder
-when libvterm is available. Otherwise it tries external emulators in order:
-`x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`,
-`alacritty`, `kitty`, `foot`, `xterm`; if none is found the status bar reports
-`No terminal emulator found`.
+**Opening text files:** double-clicking, pressing Enter or choosing Open on a
+regular text-like file (determined by its content type) opens the first-open
+editor picker when `editor=ask` (the default) and Lyra (`atlas-edit`) is
+installed. The dialog lists every available text editor discovered on the
+system, with Lyra selected by default, plus **Open** and **Cancel**. Choosing
+**Open** remembers the selected app id in `editor` so future text files open
+directly in it; **Cancel** leaves the setting unchanged. Change or reset the
+choice any time under Settings > Layout > Default applications > Text files,
+which lists **Ask once (suggest Lyra)** followed by every discovered editor
+(terminal editors are marked `(in terminal)` and are launched inside the
+chosen terminal). If the configured editor is missing, ATEX reports it in the
+status bar and falls back to the system handler. Images still open in the
+built-in preview and other files are unaffected.
+
+**Open in Terminal** uses the configured terminal. With `terminal_app=atlas`
+(the default), ATLAS Terminal is preferred when installed and launched in the
+current folder as `atlas-terminal -d <folder>`; failing that ATEX opens the
+embedded terminal panel when libvterm is available, and otherwise uses any
+discovered terminal emulator (`$TERMINAL`, desktop TerminalEmulator entries
+and PATH fallbacks). If the configured app is missing or fails to spawn, ATEX
+falls back to the embedded panel and then another discovered terminal; if none
+is available the status bar reports `No terminal emulator found`. Settings >
+Layout > Default applications > Open in Terminal lists every discovered
+terminal plus **Embedded terminal panel** when available.
 
 ## Image preview
 
@@ -285,8 +305,10 @@ Permissions (9-character `rwx` string) and Full path.
 ## Open With
 
 For a non-directory, **Open With…** opens a 440×400 dialog titled `Open With`
-with Cancel and Open buttons (Open is the default). It lists applications with
-defaults enabled. A successful open records the file in Recent; failures show
+with Cancel and Open buttons (Open is the default). It detects the file's
+content type (sniffing extensionless files too) and lists all available
+applications in a single chooser list instead of only the default handler. A
+successful open records the file in Recent; failures show
 `Cannot open <name>: <reason>`.
 
 ## Settings and themes
@@ -468,8 +490,8 @@ bar as `Extraction complete`.
   libvterm development files installed (`make ui`). The terminal controls are
   disabled and "Open in Terminal" falls back to external emulators. See
   [Terminal](TERMINAL.md).
-- **"No terminal emulator found"** — no libvterm and none of the known
-  external terminals were found; install one.
+- **"No terminal emulator found"** — no `atlas-terminal`, no libvterm and
+  none of the known external terminals were found; install one.
 - **"Image is too large to preview"** — the file exceeds the 64 MiB preview
   limit.
 - **"Cannot preview image…"** — the image could not be decoded (corrupt or

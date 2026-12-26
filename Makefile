@@ -84,7 +84,7 @@ SRC_STATUS := src/status/status.c
 
 SRC_CLI := src/cli/main.c
 
-SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/portal.c src/ui/terminal.c src/ui/debug.c src/ui/ui.c src/ui/main.c
+SRC_UI := src/ui/fileview.c src/ui/chooser.c src/ui/portal.c src/ui/terminal.c src/ui/debug.c src/ui/apps.c src/ui/ui.c src/ui/main.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_FS := $(SRC_FS:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
