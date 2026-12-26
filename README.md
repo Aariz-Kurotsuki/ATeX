@@ -317,4 +317,6 @@ Errors include the failing path and reason, never a crash.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Copyright (c) 2026 Aariz-Kurotsuki.
+
+GNU General Public License v3.0 only (GPL-3.0-only) — see [LICENSE](LICENSE).

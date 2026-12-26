@@ -18,10 +18,16 @@ picker while keeping the main file manager tiled.
 ### Layout
 
 - **Navigation row** — Back, Forward, Up and Refresh buttons plus an editable
-  path entry. Placeholder: `Type a file or folder path`; tooltip: `Type a path
-  and press Enter to go there`. Pressing `Enter` with a directory navigates to
-  it; with a file in Open File mode it opens the parent folder and selects the
-  file; in Save mode a file path shows `Please choose a folder`.
+  path entry. Placeholder: `Type a file or folder path`; tooltip: `Type a path;
+  use Tab to complete, Enter to confirm`. While typing, a lightweight
+  suggestion popover lists matching folders and files under the entry
+  (folders first; Folder mode suggests folders only; hidden entries appear
+  when the prefix starts with `.` or Show hidden files is enabled). Use
+  `Up`/`Down` to highlight a suggestion, `Tab` to complete it, or click it.
+  Pressing `Enter` with a directory navigates to it; with a file in Open File
+  mode it confirms that file; in Save mode it opens the parent folder, fills
+  the Name entry and confirms. In Folder mode a file path shows
+  `Please choose a folder`.
 - **Places sidebar** — the ATEX places list (Home, XDG folders, bookmarks,
   root, mounts) with Trash, unmounted mounts and non-directories excluded.
 - **File list** — the same `AtxFileView` as the main window, shown in Details
@@ -52,8 +58,8 @@ honoured only in Open File mode. Only one chooser can be active at a time.
 - `Ctrl+L` focuses and selects the path entry. `/` pressed while the path entry
   is not focused fills the entry with `/` and focuses it.
 - Folders activate on double-click or `Enter`. In Open File mode, activating a
-  file accepts it when multiple selection is off; in Save mode double-clicking
-  a file puts its name in the Name entry.
+  file accepts the selection; in Save mode activating a file puts its name in
+  the Name entry and accepts immediately.
 - Pressing `Enter` in the Name entry accepts when the accept button is
   sensitive; Save name validation rejects empty or whitespace-only names,
   `.`, `..`, and names containing `/`.

@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #include "ui/chooser.h"
 
+#include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -37,6 +38,8 @@ typedef struct {
     GtkWidget *dialog;
     GtkWidget *view;
     GtkWidget *path_entry;
+    GtkWidget *sugg_popover;
+    GtkWidget *sugg_list;
     GtkWidget *sidebar;
     GtkWidget *status_label;
     GtkWidget *back_btn;
@@ -46,15 +49,19 @@ typedef struct {
     AtxPlaces places;
     char *current;
     char *pending_select;
+    char *accepted_path;
     GPtrArray *history;
     int hist_idx;
     guint gen;
     bool destroying;
     bool multiple;
+    bool suppress_sugg;
     gint refs;
 } Chooser;
 
 static Chooser *active_chooser = NULL;
+
+static void ch_sugg_hide(Chooser *ch);
 
 static void chooser_ref(Chooser *ch) {
     if (ch) g_atomic_int_inc(&ch->refs);
@@ -67,6 +74,7 @@ static void chooser_unref(Chooser *ch) {
     if (ch->history) g_ptr_array_free(ch->history, TRUE);
     g_free(ch->current);
     g_free(ch->pending_select);
+    g_free(ch->accepted_path);
     g_free(ch->home);
     g_free(ch);
 }
@@ -334,7 +342,12 @@ static void ch_navigate(Chooser *ch, const char *path, bool push_history) {
     ch->current = g_strdup(norm);
     g_free(norm);
     g_clear_pointer(&ch->pending_select, g_free);
-    if (ch->path_entry) gtk_entry_set_text(GTK_ENTRY(ch->path_entry), ch->current);
+    if (ch->path_entry) {
+        ch->suppress_sugg = true;
+        gtk_entry_set_text(GTK_ENTRY(ch->path_entry), ch->current);
+        ch->suppress_sugg = false;
+        ch_sugg_hide(ch);
+    }
     ch_sync_sidebar(ch);
     ch_update_nav(ch);
     ch_scan_start(ch);
@@ -357,6 +370,355 @@ static char *ch_resolve_input(Chooser *ch, const char *text, AtxError *err) {
     char *norm = atx_path_normalize(joined, err);
     g_free(joined);
     return norm;
+}
+
+typedef struct {
+    char *display;
+    char *path;
+    bool is_dir;
+} ChSuggestion;
+
+static void ch_sugg_free(gpointer p) {
+    ChSuggestion *s = p;
+    if (!s) return;
+    g_free(s->display);
+    g_free(s->path);
+    g_free(s);
+}
+
+static void ch_sugg_hide(Chooser *ch) {
+    if (ch && ch->sugg_popover && gtk_widget_get_visible(ch->sugg_popover))
+        gtk_popover_popdown(GTK_POPOVER(ch->sugg_popover));
+}
+
+static void ch_sugg_clear(Chooser *ch) {
+    if (!ch || !ch->sugg_list) return;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ch->sugg_list));
+    for (GList *l = rows; l; l = l->next)
+        gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(rows);
+}
+
+static void ch_sugg_row_activated(GtkListBox *box, GtkListBoxRow *row,
+                                  gpointer data);
+
+static void ch_sugg_build(Chooser *ch) {
+    ch->sugg_popover = gtk_popover_new(ch->path_entry);
+    gtk_popover_set_modal(GTK_POPOVER(ch->sugg_popover), FALSE);
+    gtk_popover_set_position(GTK_POPOVER(ch->sugg_popover), GTK_POS_BOTTOM);
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sw),
+                                                     TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(sw), 240);
+    gtk_widget_set_size_request(sw, 420, -1);
+    ch->sugg_list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(ch->sugg_list),
+                                    GTK_SELECTION_SINGLE);
+    gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(ch->sugg_list),
+                                              TRUE);
+    g_signal_connect(ch->sugg_list, "row-activated",
+                     G_CALLBACK(ch_sugg_row_activated), ch);
+    gtk_container_add(GTK_CONTAINER(sw), ch->sugg_list);
+    gtk_container_add(GTK_CONTAINER(ch->sugg_popover), sw);
+    gtk_widget_show_all(sw);
+}
+
+static bool ch_try_accept(Chooser *ch) {
+    if (!ch || ch->destroying || !ch->dialog) return false;
+    GtkWidget *accept = gtk_dialog_get_widget_for_response(
+        GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+    if (accept && gtk_widget_get_sensitive(accept)) {
+        gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+        return true;
+    }
+    return false;
+}
+
+/* Accept a typed/completed file path. Open mode returns the path directly;
+ * Save mode navigates to its parent, fills the name field and confirms. */
+static void ch_accept_file_path(Chooser *ch, const char *path) {
+    if (!ch || ch->destroying || !ch->dialog || !path || !path[0]) return;
+    if (ch->mode == ATX_CHOOSER_FILE) {
+        g_free(ch->accepted_path);
+        ch->accepted_path = g_strdup(path);
+        gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+        return;
+    }
+    if (ch->mode == ATX_CHOOSER_SAVE) {
+        AtxError err;
+        atx_error_clear(&err);
+        char *dir = atx_path_dirname_dup(path, &err);
+        char *base = atx_path_basename_dup(path, &err);
+        if (dir && base && ch_is_dir(dir) && ch_valid_save_name(base) &&
+            ch->name_entry) {
+            ch_navigate(ch, dir, true);
+            if (!ch->destroying) {
+                gtk_entry_set_text(GTK_ENTRY(ch->name_entry), base);
+                ch_update_buttons(ch);
+                ch_try_accept(ch);
+            }
+        } else if (ch->status_label) {
+            gtk_label_set_text(GTK_LABEL(ch->status_label),
+                               dir && !ch_is_dir(dir) ? "Path not found"
+                                                      : "Invalid file name");
+        }
+        g_free(dir);
+        g_free(base);
+    }
+}
+
+static void ch_sugg_apply_row(Chooser *ch, GtkListBoxRow *row, bool activate) {
+    if (!ch || !row || !ch->path_entry) return;
+    const char *display = g_object_get_data(G_OBJECT(row), "atx-suggest");
+    const char *path = g_object_get_data(G_OBJECT(row), "atx-suggest-path");
+    bool is_dir = GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(row), "atx-suggest-dir")) != 0;
+    if (!display || !path) return;
+    ch_sugg_hide(ch);
+    ch->suppress_sugg = true;
+    gtk_entry_set_text(GTK_ENTRY(ch->path_entry), display);
+    ch->suppress_sugg = false;
+    if (!activate) {
+        gtk_widget_grab_focus(ch->path_entry);
+        gtk_editable_set_position(GTK_EDITABLE(ch->path_entry), -1);
+        return;
+    }
+    if (is_dir)
+        ch_navigate(ch, path, true);
+    else
+        ch_accept_file_path(ch, path);
+}
+
+static void ch_sugg_row_activated(GtkListBox *box, GtkListBoxRow *row,
+                                  gpointer data) {
+    (void)box;
+    ch_sugg_apply_row(data, row, true);
+}
+
+static gint ch_sugg_cmp(gconstpointer a, gconstpointer b) {
+    const ChSuggestion *sa = *(ChSuggestion *const *)a;
+    const ChSuggestion *sb = *(ChSuggestion *const *)b;
+    if (sa->is_dir != sb->is_dir) return sa->is_dir ? -1 : 1;
+    return g_ascii_strcasecmp(sa->display, sb->display);
+}
+
+/* Build suggestions for the typed path under the path entry. Folders and
+ * files are both suggested in File/Save modes; Folder mode suggests folders
+ * only. Hidden entries appear when the prefix starts with '.' or Show hidden
+ * files is enabled. */
+static void ch_sugg_update(Chooser *ch, const char *text) {
+    if (!ch || ch->destroying || !ch->sugg_popover || !ch->path_entry ||
+        !gtk_widget_get_visible(ch->path_entry) || !text || !text[0]) {
+        ch_sugg_hide(ch);
+        return;
+    }
+    char *typed_dir = NULL;
+    const char *base = "";
+    bool absolute = text[0] == '/' || strcmp(text, "~") == 0 ||
+                    strncmp(text, "~/", 2) == 0;
+    if (strcmp(text, "~") == 0) {
+        typed_dir = g_strdup("~/");
+        base = "";
+    } else {
+        const char *slash = strrchr(text, '/');
+        if (slash) {
+            typed_dir = g_strndup(text, (size_t)(slash - text) + 1);
+            base = slash + 1;
+        } else {
+            typed_dir = g_strdup("");
+            base = text;
+        }
+    }
+    char *scan_dir = NULL;
+    AtxError err;
+    atx_error_clear(&err);
+    if (absolute) {
+        scan_dir = atx_path_expand_home(typed_dir, ch->home, &err);
+    } else if (!typed_dir[0]) {
+        scan_dir = g_strdup(ch->current && ch->current[0]
+                                ? ch->current
+                                : (ch->home ? ch->home : "/"));
+    } else {
+        const char *base_abs = ch->current && ch->current[0]
+                                   ? ch->current
+                                   : (ch->home ? ch->home : "/");
+        char *rel = g_strdup(typed_dir);
+        size_t tl = strlen(rel);
+        if (tl > 1 && rel[tl - 1] == '/') rel[tl - 1] = 0;
+        scan_dir = g_build_filename(base_abs, rel, NULL);
+        g_free(rel);
+    }
+    if (!scan_dir) {
+        g_free(typed_dir);
+        ch_sugg_hide(ch);
+        return;
+    }
+
+    GPtrArray *sugs = g_ptr_array_new_with_free_func(ch_sugg_free);
+    DIR *d = opendir(scan_dir);
+    if (d) {
+        size_t blen = strlen(base);
+        bool allow_hidden =
+            ch->cfg.show_hidden || (blen > 0 && base[0] == '.');
+        size_t examined = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && examined < 4096 &&
+               sugs->len < 64) {
+            examined++;
+            const char *name = de->d_name;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+            if (name[0] == '.' && !allow_hidden) continue;
+            if (blen > 0 && g_ascii_strncasecmp(name, base, blen) != 0)
+                continue;
+            char *full = g_build_filename(scan_dir, name, NULL);
+            struct stat st;
+            if (!full || stat(full, &st) != 0) {
+                g_free(full);
+                continue;
+            }
+            bool is_dir = S_ISDIR(st.st_mode);
+            if (!is_dir && !S_ISREG(st.st_mode)) {
+                g_free(full);
+                continue;
+            }
+            if (is_dir && access(full, R_OK | X_OK) != 0) {
+                g_free(full);
+                continue;
+            }
+            if (ch->mode == ATX_CHOOSER_FOLDER && !is_dir) {
+                g_free(full);
+                continue;
+            }
+            ChSuggestion *s = g_new0(ChSuggestion, 1);
+            s->display = g_strdup_printf("%s%s%s", typed_dir, name,
+                                         is_dir ? "/" : "");
+            s->path = full;
+            s->is_dir = is_dir;
+            g_ptr_array_add(sugs, s);
+        }
+        closedir(d);
+    }
+    g_free(scan_dir);
+    g_free(typed_dir);
+
+    ch_sugg_clear(ch);
+    if (sugs->len == 0) {
+        g_ptr_array_free(sugs, TRUE);
+        ch_sugg_hide(ch);
+        return;
+    }
+    g_ptr_array_sort(sugs, ch_sugg_cmp);
+    guint n = sugs->len > 12 ? 12 : sugs->len;
+    for (guint i = 0; i < n; i++) {
+        const ChSuggestion *s = g_ptr_array_index(sugs, i);
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *lbl = gtk_label_new(s->display);
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_margin_start(lbl, 8);
+        gtk_widget_set_margin_end(lbl, 8);
+        gtk_widget_set_margin_top(lbl, 5);
+        gtk_widget_set_margin_bottom(lbl, 5);
+        gtk_container_add(GTK_CONTAINER(row), lbl);
+        g_object_set_data_full(G_OBJECT(row), "atx-suggest",
+                               g_strdup(s->display), g_free);
+        g_object_set_data_full(G_OBJECT(row), "atx-suggest-path",
+                               g_strdup(s->path), g_free);
+        g_object_set_data(G_OBJECT(row), "atx-suggest-dir",
+                          GINT_TO_POINTER(s->is_dir ? 1 : 0));
+        gtk_widget_show_all(row);
+        gtk_container_add(GTK_CONTAINER(ch->sugg_list), row);
+    }
+    g_ptr_array_free(sugs, TRUE);
+
+    if (!gtk_widget_get_visible(ch->sugg_popover))
+        gtk_popover_popup(GTK_POPOVER(ch->sugg_popover));
+    else
+        gtk_widget_queue_resize(ch->sugg_popover);
+    gtk_widget_grab_focus(ch->path_entry);
+}
+
+static void ch_sugg_move_selection(Chooser *ch, bool down) {
+    if (!ch || !ch->sugg_list) return;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ch->sugg_list));
+    guint n = g_list_length(rows);
+    if (n == 0) {
+        g_list_free(rows);
+        return;
+    }
+    GtkListBoxRow *sel =
+        gtk_list_box_get_selected_row(GTK_LIST_BOX(ch->sugg_list));
+    int idx = -1;
+    for (guint i = 0; i < n; i++) {
+        if (g_list_nth_data(rows, i) == sel) {
+            idx = (int)i;
+            break;
+        }
+    }
+    int nidx = down ? (idx + 1 < (int)n ? idx + 1 : 0)
+                    : (idx <= 0 ? (int)n - 1 : idx - 1);
+    gtk_list_box_select_row(GTK_LIST_BOX(ch->sugg_list),
+                            GTK_LIST_BOX_ROW(g_list_nth_data(rows,
+                                                            (guint)nidx)));
+    g_list_free(rows);
+}
+
+static GtkListBoxRow *ch_sugg_first_row(Chooser *ch) {
+    if (!ch || !ch->sugg_list) return NULL;
+    GList *rows = gtk_container_get_children(GTK_CONTAINER(ch->sugg_list));
+    GtkListBoxRow *row = rows ? GTK_LIST_BOX_ROW(rows->data) : NULL;
+    g_list_free(rows);
+    return row;
+}
+
+static void ch_path_changed(GtkEntry *entry, gpointer data) {
+    Chooser *ch = data;
+    if (!ch || ch->destroying) return;
+    if (ch->suppress_sugg) {
+        ch_sugg_hide(ch);
+        return;
+    }
+    ch_sugg_update(ch, gtk_entry_get_text(entry));
+}
+
+static gboolean ch_path_key_press(GtkWidget *widget, GdkEventKey *event,
+                                  gpointer data) {
+    (void)widget;
+    Chooser *ch = data;
+    if (!ch || ch->destroying || !event || !ch->sugg_popover) return FALSE;
+    bool pop = gtk_widget_get_visible(ch->sugg_popover);
+    if (pop && (event->keyval == GDK_KEY_Down || event->keyval == GDK_KEY_Up)) {
+        ch_sugg_move_selection(ch, event->keyval == GDK_KEY_Down);
+        return TRUE;
+    }
+    if (pop && event->keyval == GDK_KEY_Tab) {
+        GtkListBoxRow *row =
+            gtk_list_box_get_selected_row(GTK_LIST_BOX(ch->sugg_list));
+        if (!row) row = ch_sugg_first_row(ch);
+        if (row) {
+            ch_sugg_apply_row(ch, row, false);
+            return TRUE;
+        }
+    }
+    if (pop && (event->keyval == GDK_KEY_Return ||
+                event->keyval == GDK_KEY_KP_Enter ||
+                event->keyval == GDK_KEY_ISO_Enter)) {
+        GtkListBoxRow *row =
+            gtk_list_box_get_selected_row(GTK_LIST_BOX(ch->sugg_list));
+        if (row) {
+            ch_sugg_apply_row(ch, row, true);
+            return TRUE;
+        }
+        ch_sugg_hide(ch);
+        return FALSE;
+    }
+    if (pop && event->keyval == GDK_KEY_Escape) {
+        ch_sugg_hide(ch);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static gboolean ch_key_press(GtkWidget *widget, GdkEventKey *event,
@@ -385,6 +747,8 @@ static gboolean ch_key_press(GtkWidget *widget, GdkEventKey *event,
 static void ch_path_activate(GtkEntry *entry, gpointer data) {
     (void)entry;
     Chooser *ch = data;
+    if (!ch || ch->destroying) return;
+    ch_sugg_hide(ch);
     const char *text = gtk_entry_get_text(GTK_ENTRY(ch->path_entry));
     AtxError err;
     atx_error_clear(&err);
@@ -396,6 +760,12 @@ static void ch_path_activate(GtkEntry *entry, gpointer data) {
     }
     struct stat st;
     if (stat(abs, &st) != 0) {
+        if (ch->mode == ATX_CHOOSER_SAVE) {
+            /* Save mode accepts a new file name in an existing folder. */
+            ch_accept_file_path(ch, abs);
+            g_free(abs);
+            return;
+        }
         if (ch->status_label)
             gtk_label_set_text(GTK_LABEL(ch->status_label), "Path not found");
         g_free(abs);
@@ -407,14 +777,9 @@ static void ch_path_activate(GtkEntry *entry, gpointer data) {
         return;
     }
     if (ch->mode == ATX_CHOOSER_FILE) {
-        AtxError derr;
-        atx_error_clear(&derr);
-        char *dir = atx_path_dirname_dup(abs, &derr);
-        if (dir) {
-            ch->pending_select = g_strdup(abs);
-            ch_navigate(ch, dir, true);
-            g_free(dir);
-        }
+        ch_accept_file_path(ch, abs);
+    } else if (ch->mode == ATX_CHOOSER_SAVE) {
+        ch_accept_file_path(ch, abs);
     } else if (ch->status_label) {
         gtk_label_set_text(GTK_LABEL(ch->status_label),
                            "Please choose a folder");
@@ -485,11 +850,11 @@ static void ch_view_activate(AtxFileView *view, const char *path,
         if (ch->name_entry) {
             gtk_entry_set_text(GTK_ENTRY(ch->name_entry), base);
             ch_update_buttons(ch);
+            ch_try_accept(ch);
         }
         return;
     }
-    if (ch->mode == ATX_CHOOSER_FILE && !ch->multiple)
-        gtk_dialog_response(GTK_DIALOG(ch->dialog), GTK_RESPONSE_ACCEPT);
+    if (ch->mode == ATX_CHOOSER_FILE) ch_try_accept(ch);
 }
 
 static void ch_selection_changed(AtxFileView *view, gpointer data) {
@@ -533,6 +898,8 @@ static void ch_on_dialog_destroy(GtkWidget *widget, gpointer data) {
     ch->dialog = NULL;
     ch->view = NULL;
     ch->path_entry = NULL;
+    ch->sugg_popover = NULL;
+    ch->sugg_list = NULL;
     ch->sidebar = NULL;
     ch->status_label = NULL;
     ch->back_btn = NULL;
@@ -590,6 +957,12 @@ static char **ch_collect_paths(Chooser *ch) {
         }
         g_free(name);
         (void)count;
+        return out;
+    }
+    if (ch->mode == ATX_CHOOSER_FILE && ch->accepted_path &&
+        ch->accepted_path[0] && !ch_is_dir(ch->accepted_path)) {
+        out = g_new0(char *, 2);
+        out[0] = g_strdup(ch->accepted_path);
         return out;
     }
     size_t n = 0;
@@ -725,9 +1098,14 @@ char **atx_chooser_run_paths(const AtxChooserOptions *opts) {
     gtk_style_context_add_class(gtk_widget_get_style_context(ch->path_entry),
                                 "atex-addr");
     gtk_widget_set_tooltip_text(ch->path_entry,
-                                "Type a path and press Enter to go there");
+                                "Type a path; use Tab to complete, Enter to confirm");
     g_signal_connect(ch->path_entry, "activate",
                      G_CALLBACK(ch_path_activate), ch);
+    g_signal_connect(ch->path_entry, "changed",
+                     G_CALLBACK(ch_path_changed), ch);
+    g_signal_connect(ch->path_entry, "key-press-event",
+                     G_CALLBACK(ch_path_key_press), ch);
+    ch_sugg_build(ch);
     gtk_box_pack_start(GTK_BOX(bar), ch->back_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), ch->fwd_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), ch->up_btn, FALSE, FALSE, 0);

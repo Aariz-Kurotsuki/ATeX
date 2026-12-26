@@ -136,11 +136,13 @@ The ATEX chooser is used by `Extract to…` and by the XDG portal backend. See
 | --- | --- |
 | `Ctrl+L` | Focus and select the path entry. |
 | `/` (when the path entry is not focused) | Put `/` into the path entry and focus it. |
-| `Enter` in path entry | Navigate to the typed path. |
+| `Enter` in path entry | Navigate to the typed folder, confirm a typed file (Open/Save modes), or accept the highlighted suggestion. |
+| `Tab` in path entry | Complete the highlighted or first path suggestion. |
+| `Up` / `Down` in path entry | Move the suggestion highlight while the suggestion popover is open. |
 | `Enter` in name entry (Save mode) | Accept, if the name is valid and the button is sensitive. |
-| `Enter` on selection | Accept for files (single selection) or navigate folders. |
+| `Enter` on selection | Accept a selected file (Open/Save modes) or navigate folders. |
 | Double-click folder | Navigate into it. |
-| Double-click file (Open mode, single) | Accept that file. |
-| Double-click file (Save mode) | Put the file name into the Name entry. |
-| `Esc` | Cancel the dialog. |
+| Double-click file (Open mode) | Accept that file. |
+| Double-click file (Save mode) | Put the file name into the Name entry and accept. |
+| `Esc` | Hide the suggestion popover, or cancel the dialog. |
 | `Ctrl+click` / `Shift+click` | Multiple selection when the mode allows it (Open File with `multiple`). |
